@@ -13,11 +13,14 @@ interface ConfiguratorColumnProps {
   onChangeStoryInput: (val: string) => void;
   workflowMode: WorkflowMode;
   onChangeWorkflowMode: (mode: WorkflowMode) => void;
+  durationMode: 'auto' | 'manual';
+  onChangeDurationMode: (mode: 'auto' | 'manual') => void;
   durationSeconds: number;
   onChangeDurationSeconds: (secs: number) => void;
-  selectedMode: ScriptModeId;
+  selectedMode: ScriptModeId[];
   onSelectMode: (mode: ScriptModeId) => void;
-  selectedVibe: ScriptVibeId;
+  onSelectSingleMode: (mode: ScriptModeId) => void;
+  selectedVibe: ScriptVibeId[];
   onSelectVibe: (vibe: ScriptVibeId) => void;
   audience: AudienceTarget;
   onChangeAudience: (aud: AudienceTarget) => void;
@@ -35,10 +38,13 @@ export function ConfiguratorColumn({
   onChangeStoryInput,
   workflowMode,
   onChangeWorkflowMode,
+  durationMode,
+  onChangeDurationMode,
   durationSeconds,
   onChangeDurationSeconds,
   selectedMode,
   onSelectMode,
+  onSelectSingleMode,
   selectedVibe,
   onSelectVibe,
   audience,
@@ -136,7 +142,7 @@ export function ConfiguratorColumn({
               type="button"
               onClick={() => {
                 onChangeStoryInput(sample.story);
-                onSelectMode(sample.mode);
+                onSelectSingleMode(sample.mode);
               }}
               className="text-zinc-400 hover:text-amber-300 underline underline-offset-4 decoration-white/15 hover:decoration-amber-400/60 transition-colors cursor-pointer"
             >
@@ -148,29 +154,65 @@ export function ConfiguratorColumn({
 
       {/* Duration + Audience + Line Formatting */}
       <div className="pt-4 border-t border-white/8 space-y-5">
-        <div>
-          <div className="flex items-center justify-between text-xs mb-2">
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2 text-xs">
             <span className="font-medium text-zinc-300">Video Duration</span>
-            <span className="font-mono text-zinc-300">
-              {formatDurationLabel(durationSeconds)} · ~{targetWords} words
-            </span>
+            <div className="flex items-center gap-1 p-0.5 bg-[#0E0F12] border border-white/8 rounded-md">
+              <button
+                type="button"
+                onClick={() => onChangeDurationMode('auto')}
+                className={`px-2 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                  durationMode === 'auto'
+                    ? 'bg-[#1E2128] text-amber-300'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                AI Auto Length
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeDurationMode('manual')}
+                className={`px-2 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                  durationMode === 'manual'
+                    ? 'bg-[#1E2128] text-amber-300'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                Manual
+              </button>
+            </div>
           </div>
-          <input
-            type="range"
-            min={15}
-            max={180}
-            step={5}
-            value={durationSeconds}
-            onChange={(e) => onChangeDurationSeconds(Number(e.target.value))}
-            aria-label="Video duration in seconds"
-            className="w-full accent-amber-400 cursor-pointer"
-          />
-          <div className="flex justify-between text-[11px] font-mono text-zinc-500 mt-1">
-            <span>15s</span>
-            <span>60s</span>
-            <span>2m</span>
-            <span>3m</span>
-          </div>
+
+          {durationMode === 'auto' ? (
+            <p className="text-xs text-zinc-400 bg-[#0E0F12] border border-white/6 rounded-lg px-3 py-2.5 leading-relaxed">
+              After research &amp; your answers, the AI chooses the ideal length for this story so it lands cleanly without fluff or rushing.
+            </p>
+          ) : (
+            <div>
+              <div className="flex items-center justify-between text-xs mb-1.5">
+                <span className="text-zinc-500">Target length</span>
+                <span className="font-mono text-zinc-300">
+                  {formatDurationLabel(durationSeconds)} · ~{targetWords} words
+                </span>
+              </div>
+              <input
+                type="range"
+                min={15}
+                max={180}
+                step={5}
+                value={durationSeconds}
+                onChange={(e) => onChangeDurationSeconds(Number(e.target.value))}
+                aria-label="Video duration in seconds"
+                className="w-full accent-amber-400 cursor-pointer"
+              />
+              <div className="flex justify-between text-[11px] font-mono text-zinc-500 mt-1">
+                <span>15s</span>
+                <span>60s</span>
+                <span>2m</span>
+                <span>3m</span>
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -224,15 +266,17 @@ export function ConfiguratorColumn({
         </div>
       </div>
 
-      {/* 10 Script Modes */}
+      {/* Script Modes (Multi-select) */}
       <div className="pt-4 border-t border-white/8">
         <div className="flex items-center justify-between mb-2.5">
-          <span className="text-xs font-medium text-zinc-300">Script Mode (10)</span>
-          <span className="text-xs text-zinc-500">Flexible guidance</span>
+          <span className="text-xs font-medium text-zinc-300">
+            Script Modes ({selectedMode.length} selected)
+          </span>
+          <span className="text-xs text-zinc-500">Pick 1 or blend multiple</span>
         </div>
         <div className="grid grid-cols-2 gap-2">
           {SCRIPT_MODES.map((m) => {
-            const active = selectedMode === m.id;
+            const active = selectedMode.includes(m.id);
             return (
               <button
                 key={m.id}
@@ -259,15 +303,15 @@ export function ConfiguratorColumn({
         </div>
       </div>
 
-      {/* 12 Vibes */}
+      {/* Delivery Vibes (Multi-select) */}
       <div className="pt-4 border-t border-white/8">
         <div className="flex items-center justify-between mb-2.5">
-          <span className="text-xs font-medium text-zinc-300">Delivery Vibe (12)</span>
-          <span className="text-xs text-zinc-500">Remembered per mode</span>
+          <span className="text-xs font-medium text-zinc-300">Delivery Vibes (Multi-select)</span>
+          <span className="text-xs text-zinc-500">Combine for rich tone</span>
         </div>
         <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5">
           {SCRIPT_VIBES.map((vibe) => {
-            const active = selectedVibe === vibe;
+            const active = selectedVibe.includes(vibe);
             return (
               <button
                 key={vibe}

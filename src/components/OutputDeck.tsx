@@ -212,10 +212,23 @@ export function OutputDeck({
               <span className="font-mono text-zinc-300">
                 {deck.wordCount} words (~{deck.estimatedSeconds}s)
               </span>
+              {deck.recommendedDurationSeconds && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono text-amber-300">
+                    AI Ideal Length: {deck.recommendedDurationSeconds}s
+                  </span>
+                </>
+              )}
             </div>
             <h2 className="text-xl font-display font-semibold text-zinc-100 text-balance">
               {deck.title}
             </h2>
+            {deck.durationRationale && (
+              <p className="text-xs text-zinc-400 leading-relaxed pt-0.5">
+                Pacing note: {deck.durationRationale}
+              </p>
+            )}
           </div>
 
           <div className="flex items-center gap-2 shrink-0 flex-wrap">

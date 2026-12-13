@@ -122,3 +122,56 @@ export const STARTER_STORIES: StarterStory[] = [
       'In a single week, a student-led movement unseated Serbia’s 14-year government, Brazil halted Latin America’s right-wing wave, Israel entered a high-stakes election fight, and US midterms put foreign policy on the ballot.',
   },
 ];
+
+export interface ScoutCategoryPreset {
+  id: string;
+  label: string;
+  examples: string;
+  nonNewsFriendly?: boolean;
+}
+
+export const SCOUT_CATEGORY_PRESETS: ScoutCategoryPreset[] = [
+  {
+    id: 'Business & Money',
+    label: 'Business & Money',
+    examples: 'Chegg, McDonald’s AI pricing, cities running out of cash',
+  },
+  {
+    id: 'AI & Tech Shocks',
+    label: 'AI & Tech Shocks',
+    examples: 'AI voice models, Google data policy, Bitcoin & quantum fears',
+  },
+  {
+    id: 'Crazy But True',
+    label: 'Crazy But True',
+    examples: 'Punch the monkey, Singapore AI crocodile, monk’s 12-year isolation, Brazil reading for shorter sentences',
+    nonNewsFriendly: true,
+  },
+  {
+    id: 'Real-Story Deep Dives',
+    label: 'Real-Story Deep Dives',
+    examples: 'Sentinel Island missionary story, compelling human storytelling',
+    nonNewsFriendly: true,
+  },
+  {
+    id: 'Sports & Celebrity Drama',
+    label: 'Sports & Celebrity Drama',
+    examples: 'Ronaldo & Messi, Ronaldo’s #7 jersey',
+  },
+  {
+    id: 'Creator & Internet Drama',
+    label: 'Creator & Internet Drama',
+    examples: 'Speed, Kai Cenat (careful sourcing only)',
+  },
+  {
+    id: 'Africa & Uganda Stories',
+    label: 'Africa & Uganda Stories',
+    examples: 'Uganda, Kampala, Johannesburg, Ethiopia',
+  },
+  {
+    id: 'Big World Events',
+    label: 'Big World Events',
+    examples: 'Major global shifts, Serbia, viral geopolitical shockwaves',
+  },
+];
+

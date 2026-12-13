@@ -150,10 +150,11 @@ async function callOpenRouterFallback(params: {
   contents: string;
   systemInstruction?: string;
   responseSchema?: Schema;
+  model?: string;
 }): Promise<{ response: GenerateContentResponse; searchUsed: boolean }> {
   const openRouterKey = process.env.OPENROUTER_API_KEY;
   if (!openRouterKey) {
-    throw new Error('OPENROUTER_API_KEY is not configured.');
+    throw new Error('OPENROUTER_API_KEY is not configured in Settings > Secrets.');
   }
 
   const messages: Array<{ role: string; content: string }> = [];
@@ -162,10 +163,11 @@ async function callOpenRouterFallback(params: {
   }
   let userContent = params.contents;
   if (params.responseSchema) {
-    userContent += `\n\nReturn valid JSON matching this schema:\n${JSON.stringify(params.responseSchema, null, 2)}`;
+    userContent += `\n\nReturn ONLY a single valid JSON object matching this schema:\n${JSON.stringify(params.responseSchema, null, 2)}`;
   }
   messages.push({ role: 'user', content: userContent });
 
+  const chosenModel = params.model?.trim() || 'deepseek/deepseek-chat';
   const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
     headers: {
@@ -175,15 +177,15 @@ async function callOpenRouterFallback(params: {
       'X-Title': 'Gali News Studio',
     },
     body: JSON.stringify({
-      model: 'deepseek/deepseek-chat',
+      model: chosenModel,
       messages,
-      response_format: params.responseSchema ? { type: 'json_object' } : undefined,
+      ...(params.responseSchema ? { response_format: { type: 'json_object' } } : {}),
     }),
   });
 
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`OpenRouter fallback error (${res.status}): ${errText}`);
+    throw new Error(`OpenRouter error (${res.status}): ${errText}`);
   }
 
   const json = (await res.json()) as {
@@ -198,6 +200,55 @@ async function callOpenRouterFallback(params: {
     } as unknown as GenerateContentResponse,
     searchUsed: false,
   };
+}
+
+async function generateBrainJson<T>(params: {
+  aiProvider?: string;
+  customModel?: string;
+  prompt: string;
+  schema: Schema;
+  systemInstruction: string;
+  useLiveTools?: boolean;
+  useUrlContext?: boolean;
+}): Promise<T> {
+  const provider = params.aiProvider || 'gemini-lite';
+  if (provider === 'openrouter-deepseek' || provider === 'openrouter-custom') {
+    const modelSlug =
+      provider === 'openrouter-custom' && params.customModel?.trim()
+        ? params.customModel.trim()
+        : 'deepseek/deepseek-chat';
+    const { response } = await callOpenRouterFallback({
+      contents: params.prompt,
+      systemInstruction: params.systemInstruction,
+      responseSchema: params.schema,
+      model: modelSlug,
+    });
+    const parsed = parseJsonFromText<T>(response.text ?? '{}');
+    if (parsed) return parsed;
+    throw new Error(`OpenRouter (${modelSlug}) returned invalid JSON.`);
+  }
+
+  const ai = getAiClient();
+  const preferredModel = provider === 'gemini-primary' ? PRIMARY_MODEL : LITE_FALLBACK_MODEL;
+  if (params.useLiveTools) {
+    const grounded = await generateGroundedJsonSingleCall<T>(
+      ai,
+      params.prompt,
+      params.schema,
+      params.systemInstruction,
+      true,
+      Boolean(params.useUrlContext),
+      preferredModel
+    );
+    return grounded.data;
+  }
+  return await generateStructuredJson<T>(
+    ai,
+    params.prompt,
+    params.schema,
+    params.systemInstruction,
+    preferredModel
+  );
 }
 
 async function generateWithRetry(
@@ -603,7 +654,7 @@ app.post('/api/generate-hooks', async (req: Request, res: Response) => {
       answers?: Array<{ question: string; answer: string }>;
       audience?: string;
       mode?: string;
-      vibe?: string;
+      vibe?: string | string[];
       brainMemories?: BrainMemoryInput[];
     };
 
@@ -643,7 +694,7 @@ Write 5 genuinely scroll-stopping TikTok spoken opening hooks for this story —
 
 Story Input: ${storyInput}
 Mode Guidance: ${mode || 'Smart Mode'}
-Vibe Guidance: ${vibe || 'Investigative'}
+Vibe Guidance: ${Array.isArray(vibe) ? vibe.join(' + ') : (vibe || 'Investigative')}
 Target Audience: ${audience || 'Global'}
 
 Research Briefing:
@@ -686,6 +737,7 @@ app.post('/api/generate-script', async (req: Request, res: Response) => {
       mode,
       vibe,
       durationSeconds,
+      autoDuration,
       audience,
       formatStyle,
       selectedHook,
@@ -696,9 +748,10 @@ app.post('/api/generate-script', async (req: Request, res: Response) => {
       brainMemories,
     } = req.body as {
       storyInput?: string;
-      mode?: string;
-      vibe?: string;
+      mode?: string | string[];
+      vibe?: string | string[];
       durationSeconds?: number;
+      autoDuration?: boolean;
       audience?: string;
       formatStyle?: string;
       selectedHook?: string;
@@ -716,8 +769,10 @@ app.post('/api/generate-script', async (req: Request, res: Response) => {
 
     const ai = getAiClient();
     const today = getTodayContext();
+    const isAutoDuration = Boolean(autoDuration);
     const targetSeconds = Math.max(15, Math.min(180, Number(durationSeconds) || 60));
     const targetWords = Math.round(targetSeconds * 2.5);
+    const modeString = Array.isArray(mode) ? mode.join(' + ') : (mode || 'Smart Mode');
     const chosenHook = customHook?.trim() || selectedHook?.trim() || '';
     const isCaptionBreaks = formatStyle !== 'paragraphs';
 
@@ -727,6 +782,8 @@ app.post('/api/generate-script', async (req: Request, res: Response) => {
         title: { type: Type.STRING },
         resolvedMode: { type: Type.STRING },
         resolvedVibe: { type: Type.STRING },
+        recommendedDurationSeconds: { type: Type.NUMBER },
+        durationRationale: { type: Type.STRING },
         hook: { type: Type.STRING },
         scriptBeats: {
           type: Type.ARRAY,
@@ -776,6 +833,8 @@ app.post('/api/generate-script', async (req: Request, res: Response) => {
         'title',
         'resolvedMode',
         'resolvedVibe',
+        'recommendedDurationSeconds',
+        'durationRationale',
         'hook',
         'scriptBeats',
         'hashtags',
@@ -793,9 +852,13 @@ STORY INPUT:
 ${storyInput}
 
 CONFIGURATION:
-- Requested Mode: ${mode || 'Smart Mode'} (use as natural direction, never stiffly if the story calls for something sharper)
-- Requested Vibe: ${vibe || 'Investigative'}
-- Target Duration: ${targetSeconds} seconds (~${targetWords} spoken words total — stay tightly near this word count!)
+- Requested Mode(s): ${modeString} (blend these modes naturally if multiple are listed)
+- Requested Vibe(s): ${Array.isArray(vibe) ? vibe.join(' + ') : (vibe || 'Investigative')}
+- Target Duration: ${
+      isAutoDuration
+        ? 'AI AUTO-SIZED — Analyze all facts, consequence chains, creator answers, and selected modes/vibes, and choose the ideal video duration (between 25 and 150 seconds, ~2.5 spoken words per second) so the story hits hard with zero fluff and zero rushing.'
+        : `${targetSeconds} seconds (~${targetWords} spoken words total — stay tightly near this word count!). Also evaluate what ideal length fits this story best and report it in recommendedDurationSeconds.`
+    }
 - Target Audience: ${audience || 'Global'} (${
       audience === 'Uganda'
         ? 'Focus directly on the Ugandan context and why Ugandan viewers care.'
@@ -825,8 +888,10 @@ ${formatBrainPromptBlock(brainMemories)}
 Return a single JSON object with these exact keys:
 {
   "title": "short working title",
-  "resolvedMode": "mode used",
-  "resolvedVibe": "vibe used",
+  "resolvedMode": "mode(s) used",
+  "resolvedVibe": "vibe(s) used",
+  "recommendedDurationSeconds": 55,
+  "durationRationale": "1 crisp sentence explaining why this duration suits the story's pacing and facts",
   "hook": "${chosenHook ? 'use the Chosen Opening Hook verbatim' : 'short, punchy 2-5 second creator hook'}",
   "scriptBeats": [
     {
@@ -863,6 +928,8 @@ Provide 7-10 rich sources (spanning Articles, YouTube videos, X posts, Instagram
       title: string;
       resolvedMode: string;
       resolvedVibe: string;
+      recommendedDurationSeconds?: number;
+      durationRationale?: string;
       hook: string;
       scriptBeats: RawScriptBeat[];
       hashtags: string[];
@@ -997,6 +1064,11 @@ Provide 7-10 rich sources (spanning Articles, YouTube videos, X posts, Instagram
       .slice(0, 5)
       .map((tag) => (tag.startsWith('#') ? tag : `#${tag.replace(/\s+/g, '')}`));
 
+    const recommendedDurationSeconds = Math.max(
+      15,
+      Math.min(180, Math.round(Number(generated.recommendedDurationSeconds) || estimatedSeconds))
+    );
+
     res.json({
       id: `deck_${Date.now()}`,
       title: generated.title,
@@ -1009,6 +1081,8 @@ Provide 7-10 rich sources (spanning Articles, YouTube videos, X posts, Instagram
       fullScript,
       wordCount: cleanWordCount,
       estimatedSeconds,
+      recommendedDurationSeconds,
+      durationRationale: generated.durationRationale || '',
       hashtags: normalizedHashtags,
       captions: (generated.captions || []).slice(0, 10),
       sources: combinedSources,
@@ -1136,13 +1210,15 @@ Update what the creator asked to change (tightening timestamps smoothly) and wri
 // 5. Story Discovery Scout
 app.post('/api/scout-stories', async (req: Request, res: Response) => {
   try {
-    const { localRegion, localCount, globalCount, nicheTopic, nicheCount } = req.body as {
-      localRegion?: string;
-      localCount?: number;
-      globalCount?: number;
-      nicheTopic?: string;
-      nicheCount?: number;
-    };
+    const { localRegion, localCount, globalCount, nicheTopic, nicheCount, selectedCategories } =
+      req.body as {
+        localRegion?: string;
+        localCount?: number;
+        globalCount?: number;
+        nicheTopic?: string;
+        nicheCount?: number;
+        selectedCategories?: string[];
+      };
 
     const today = getTodayContext();
     const region = localRegion?.trim() || 'Uganda';
@@ -1150,6 +1226,19 @@ app.post('/api/scout-stories', async (req: Request, res: Response) => {
     const gCount = Math.max(1, Math.min(15, Number(globalCount ?? 8)));
     const nTopic = nicheTopic?.trim() || 'Tech, Culture & Offbeat';
     const nCount = Math.max(0, Math.min(10, Number(nicheCount ?? 5)));
+    const activeCats =
+      Array.isArray(selectedCategories) && selectedCategories.length > 0
+        ? selectedCategories
+        : [
+            'Business & Money',
+            'AI & Tech Shocks',
+            'Crazy But True',
+            'Real-Story Deep Dives',
+            'Sports & Celebrity Drama',
+            'Creator & Internet Drama',
+            'Africa & Uganda Stories',
+            'Big World Events',
+          ];
 
     const ai = getAiClient();
     const schema: Schema = {
@@ -1201,22 +1290,28 @@ app.post('/api/scout-stories', async (req: Request, res: Response) => {
       `${today.directive}
 ${SCOUT_METHODOLOGY_PROMPT}
 
-Use Google Search to find breaking & viral scriptable stories from THIS WEEK (${today.readable}) across these categories:
-1. ${lCount} stories local to ${region} (check local outlets like Daily Monitor, New Vision, NTV Uganda, Nile Post, or local trending news).
-2. ${gCount} global stories spread across different regions (not all from one country).
-3. ${nCount} stories from "${nTopic}" (especially offbeat, viral Reddit/TikTok-verified, or surprising twists).
+Use Google Search to scout genuinely scriptable stories (including BOTH current ${today.year} stories AND fascinating timeless/non-news stories for "Crazy But True" and "Real-Story Deep Dives") across these exact target allocations:
+1. ${lCount} stories local to ${region} / Africa (check local outlets like Daily Monitor, New Vision, NTV Uganda, Nile Post, News24).
+2. ${gCount} global stories spread across different countries and categories.
+3. ${nCount} stories focused on "${nTopic}" plus non-news viral/deep-dive picks.
 
-Return ONLY a JSON object with this structure, ranked strongest-angle-first within each category:
+PRIORITY CREATOR CATEGORIES TO COVER:
+${activeCats.map((c) => `- ${c}`).join('\n')}
+
+IMPORTANT: Some stories (especially "Crazy But True" and "Real-Story Deep Dives") do NOT have to be breaking news — pick verified, mind-blowing true stories, weird loopholes, extreme human experiences, or viral creator/business/tech twists that make unforgettable short-form videos.
+Label each story's "category" cleanly using one of the priority category names above (or "${region} Local" if specifically local).
+
+Return ONLY a JSON object with this structure, ranked strongest-angle-first:
 {
   "stories": [
     {
       "id": "story_1",
-      "category": "${region} Local | Global | ${nTopic}",
+      "category": "one of the active categories above",
       "headline": "one-line headline",
       "summary": "2-3 sentence summary with at least one concrete number, name, or date",
       "strongestAngle": "the single strongest framing angle",
       "scrollStopperReason": "why this stops someone mid-scroll",
-      "verificationSource": "outlet name",
+      "verificationSource": "outlet or verified record name",
       "url": "https://..."
     }
   ]
@@ -1233,12 +1328,22 @@ Return ONLY a JSON object with this structure, ranked strongest-angle-first with
   }
 });
 
+// Brain AI Provider capabilities (without exposing keys)
+app.get('/api/brain/providers', (_req: Request, res: Response) => {
+  res.json({
+    hasGemini: Boolean(process.env.GEMINI_API_KEY),
+    hasOpenRouter: Boolean(process.env.OPENROUTER_API_KEY),
+  });
+});
+
 // 6. Creator Brain — Ingest Creator Handle Search, Batch Video Links, or Transcripts
 app.post('/api/brain/ingest', async (req: Request, res: Response) => {
   try {
-    const { mode, queryOrInput } = req.body as {
+    const { mode, queryOrInput, aiProvider, customModel } = req.body as {
       mode?: 'creator-search' | 'batch-links' | 'transcripts';
       queryOrInput?: string;
+      aiProvider?: string;
+      customModel?: string;
     };
 
     if (!queryOrInput?.trim()) {
@@ -1246,7 +1351,6 @@ app.post('/api/brain/ingest', async (req: Request, res: Response) => {
       return;
     }
 
-    const ai = getAiClient();
     const today = getTodayContext();
     const inputMode = mode || 'batch-links';
 
@@ -1313,7 +1417,7 @@ ${queryOrInput}`;
 
     const useLiveTools = inputMode !== 'transcripts';
 
-    let result: {
+    const result = await generateBrainJson<{
       ingestedVideos: Array<{
         url?: string;
         creator: string;
@@ -1330,12 +1434,11 @@ ${queryOrInput}`;
       }>;
       journalSummary: string;
       discoveredTrend: string;
-    };
-
-    if (useLiveTools) {
-      const grounded = await generateGroundedJsonSingleCall<typeof result>(
-        ai,
-        `${promptByMode}
+    }>({
+      aiProvider,
+      customModel,
+      prompt: useLiveTools
+        ? `${promptByMode}
 
 Return ONLY a JSON object matching:
 {
@@ -1347,23 +1450,14 @@ Return ONLY a JSON object matching:
   ],
   "journalSummary": "1-2 sentence learning log of what the Brain just absorbed",
   "discoveredTrend": "Key viral framing or format pattern noticed"
-}`,
-        schema,
+}`
+        : promptByMode,
+      schema,
+      systemInstruction:
         'You are the fast learning engine of a creator newsroom Brain. Extract real human storytelling instincts concisely, never robotic checklists.',
-        true,
-        urlMatches.length > 0,
-        LITE_FALLBACK_MODEL
-      );
-      result = grounded.data;
-    } else {
-      result = await generateStructuredJson<typeof result>(
-        ai,
-        promptByMode,
-        schema,
-        'You are the fast learning engine of a creator newsroom Brain. Extract real human storytelling instincts concisely, never robotic checklists.',
-        LITE_FALLBACK_MODEL
-      );
-    }
+      useLiveTools,
+      useUrlContext: urlMatches.length > 0,
+    });
 
     const nowIso = new Date().toISOString();
     res.json({
@@ -1610,15 +1704,16 @@ Extract:
   }
 );
 
-// 7. Creator Brain — Lightweight Autonomous Learning Cycle (Token-Safe)
+// 7. Creator Brain — Lightweight Autonomous Learning Cycle (Token-Safe & Provider-Selectable)
 app.post('/api/brain/learn-cycle', async (req: Request, res: Response) => {
   try {
-    const { existingTitles, recentStoryTopics } = req.body as {
+    const { existingTitles, recentStoryTopics, aiProvider, customModel } = req.body as {
       existingTitles?: string[];
       recentStoryTopics?: string[];
+      aiProvider?: string;
+      customModel?: string;
     };
 
-    const ai = getAiClient();
     const today = getTodayContext();
     const schema: Schema = {
       type: Type.OBJECT,
@@ -1640,7 +1735,7 @@ app.post('/api/brain/learn-cycle', async (req: Request, res: Response) => {
       required: ['newMemory', 'journalSummary', 'discoveredTrend'],
     };
 
-    const { data } = await generateGroundedJsonSingleCall<{
+    const data = await generateBrainJson<{
       newMemory: {
         category: string;
         title: string;
@@ -1650,9 +1745,10 @@ app.post('/api/brain/learn-cycle', async (req: Request, res: Response) => {
       };
       journalSummary: string;
       discoveredTrend: string;
-    }>(
-      ai,
-      `${today.directive}
+    }>({
+      aiProvider,
+      customModel,
+      prompt: `${today.directive}
 Run ONE focused, lightweight learning cycle for the Creator Brain.
 Research what short-form TikTok news creators (News Daddy / Dylan Page style, viral news commentary) are doing effectively RIGHT NOW in ${today.year}, and produce ONE genuinely new storytelling instinct that is NOT already in this list:
 Existing Brain Nodes: ${JSON.stringify(existingTitles || [])}
@@ -1671,11 +1767,10 @@ Return ONLY a JSON object:
   "discoveredTrend": "Short label of the current viral storytelling trend"
 }`,
       schema,
-      'You are an autonomous creator research agent keeping a newsroom Brain sharp without repeating existing lessons.',
-      true,
-      false,
-      LITE_FALLBACK_MODEL
-    );
+      systemInstruction:
+        'You are an autonomous creator research agent keeping a newsroom Brain sharp without repeating existing lessons.',
+      useLiveTools: true,
+    });
 
     const nowIso = new Date().toISOString();
     res.json({

@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  BrainAiProvider,
   BrainCategory,
   BrainIngestJob,
   BrainIngestMode,
@@ -31,6 +32,11 @@ interface CreatorBrainViewProps {
   ingestedVideos: IngestedVideoItem[];
   autoLearnEnabled: boolean;
   onToggleAutoLearn: (enabled: boolean) => void;
+  aiProvider: BrainAiProvider;
+  onChangeAiProvider: (provider: BrainAiProvider) => void;
+  customModel: string;
+  onChangeCustomModel: (model: string) => void;
+  providerAvailability: { hasGemini: boolean; hasOpenRouter: boolean };
   isLearningCycle: boolean;
   jobs: BrainIngestJob[];
   error: string | null;
@@ -67,6 +73,11 @@ export function CreatorBrainView({
   ingestedVideos,
   autoLearnEnabled,
   onToggleAutoLearn,
+  aiProvider,
+  onChangeAiProvider,
+  customModel,
+  onChangeCustomModel,
+  providerAvailability,
   isLearningCycle,
   jobs,
   error,
@@ -162,47 +173,91 @@ export function CreatorBrainView({
   return (
     <div className="space-y-6">
       {/* Brain Control Header */}
-      <section className="bg-[#16181D] border border-white/8 rounded-xl p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1 max-w-2xl">
-          <div className="flex items-center gap-2 text-xs font-mono text-amber-400">
-            <Brain className="w-4 h-4" />
-            <span>
-              {isLearningCycle
-                ? 'Agent running live learning cycle...'
-                : runningJobs.length > 0
-                  ? `${runningJobs.length} Background Job${runningJobs.length > 1 ? 's' : ''} Active · ${memories.length} Instincts`
-                  : `${memories.length} Active Instincts · ${ingestedVideos.length} Videos Absorbed`}
-            </span>
+      <section className="bg-[#16181D] border border-white/8 rounded-xl p-5 sm:p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1 max-w-2xl">
+            <div className="flex items-center gap-2 text-xs font-mono text-amber-400">
+              <Brain className="w-4 h-4" />
+              <span>
+                {isLearningCycle
+                  ? 'Agent running live learning cycle...'
+                  : runningJobs.length > 0
+                    ? `${runningJobs.length} Background Job${runningJobs.length > 1 ? 's' : ''} Active · ${memories.length} Instincts`
+                    : `${memories.length} Active Instincts · ${ingestedVideos.length} Videos Absorbed`}
+              </span>
+            </div>
+            <h1 className="text-xl font-display font-semibold text-zinc-100">
+              Creator Brain &amp; Voice Agent
+            </h1>
+            <p className="text-xs sm:text-sm text-zinc-400 leading-relaxed">
+              Every hook, video, link, and creator style absorbed here automatically shapes future
+              scripts in Script Studio. Pick which AI model runs the cycle below to save tokens.
+            </p>
           </div>
-          <h1 className="text-xl font-display font-semibold text-zinc-100">
-            Creator Brain & Voice Agent
-          </h1>
-          <p className="text-xs sm:text-sm text-zinc-400 leading-relaxed">
-            Every hook, video, link, and creator style absorbed here automatically shapes future
-            scripts in Script Studio. All 4 feeders below run independently.
-          </p>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-[#0E0F12] border border-white/10 text-xs text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoLearnEnabled}
+                onChange={(e) => onToggleAutoLearn(e.target.checked)}
+                className="accent-amber-400 rounded"
+              />
+              <span>Auto-Learn on Open</span>
+            </label>
+
+            <button
+              type="button"
+              onClick={onRunLearnCycle}
+              disabled={isLearningCycle}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-amber-400 text-[#0E0F12] text-xs font-semibold hover:bg-amber-300 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLearningCycle ? 'animate-spin' : ''}`} />
+              {isLearningCycle ? 'Learning...' : 'Run Learning Cycle'}
+            </button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          <label className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-[#0E0F12] border border-white/10 text-xs text-zinc-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={autoLearnEnabled}
-              onChange={(e) => onToggleAutoLearn(e.target.checked)}
-              className="accent-amber-400 rounded"
-            />
-            <span>Auto-Learn on Open</span>
+        {/* AI / API Engine Selector for Learning Cycles & Ingestion */}
+        <div className="pt-4 border-t border-white/8 flex flex-wrap items-end gap-3">
+          <label className="space-y-1 flex-1 min-w-[240px]">
+            <span className="block text-xs font-medium text-zinc-300">
+              Brain AI / API Engine (for Cycles &amp; Ingestion)
+            </span>
+            <select
+              value={aiProvider}
+              onChange={(e) => onChangeAiProvider(e.target.value as BrainAiProvider)}
+              className="w-full bg-[#0E0F12] border border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-amber-400/70 cursor-pointer"
+            >
+              <option value="gemini-lite">
+                Gemini Flash Lite (Low token cost · Live Web Search){providerAvailability.hasGemini ? '' : ' — No key'}
+              </option>
+              <option value="gemini-primary">
+                Gemini Primary (Deepest synthesis · Live Web Search){providerAvailability.hasGemini ? '' : ' — No key'}
+              </option>
+              <option value="openrouter-deepseek">
+                OpenRouter · DeepSeek Chat (Saves Gemini tokens){providerAvailability.hasOpenRouter ? '' : ' — Needs OPENROUTER_API_KEY'}
+              </option>
+              <option value="openrouter-custom">
+                OpenRouter · Custom Model ID (Any OpenRouter model){providerAvailability.hasOpenRouter ? '' : ' — Needs OPENROUTER_API_KEY'}
+              </option>
+            </select>
           </label>
 
-          <button
-            type="button"
-            onClick={onRunLearnCycle}
-            disabled={isLearningCycle}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-amber-400 text-[#0E0F12] text-xs font-semibold hover:bg-amber-300 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLearningCycle ? 'animate-spin' : ''}`} />
-            {isLearningCycle ? 'Learning...' : 'Run Learning Cycle'}
-          </button>
+          {aiProvider === 'openrouter-custom' && (
+            <label className="space-y-1 flex-1 min-w-[240px]">
+              <span className="block text-xs font-medium text-zinc-300">
+                OpenRouter Model Slug
+              </span>
+              <input
+                type="text"
+                value={customModel}
+                onChange={(e) => onChangeCustomModel(e.target.value)}
+                placeholder="e.g. meta-llama/llama-3.3-70b-instruct:free or openai/gpt-4o-mini"
+                className="w-full font-mono bg-[#0E0F12] border border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/70"
+              />
+            </label>
+          )}
         </div>
       </section>
 

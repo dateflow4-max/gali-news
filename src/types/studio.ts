@@ -86,6 +86,14 @@ export interface ScriptBeat {
   brollCue?: string;
 }
 
+export type DurationMode = 'auto' | 'manual';
+
+export type BrainAiProvider =
+  | 'gemini-lite'
+  | 'gemini-primary'
+  | 'openrouter-deepseek'
+  | 'openrouter-custom';
+
 export interface ProductionDeck {
   id: string;
   title: string;
@@ -98,6 +106,8 @@ export interface ProductionDeck {
   fullScript: string;
   wordCount: number;
   estimatedSeconds: number;
+  recommendedDurationSeconds?: number;
+  durationRationale?: string;
   hashtags: string[];
   captions: string[];
   sources: ScriptSourceItem[];
@@ -118,8 +128,8 @@ export interface SavedScript {
   id: string;
   deck: ProductionDeck;
   storyInput: string;
-  mode: ScriptModeId;
-  vibe: ScriptVibeId;
+  mode: ScriptModeId | ScriptModeId[];
+  vibe: ScriptVibeId | ScriptVibeId[];
   durationSeconds: number;
   savedAt: string;
 }
@@ -133,6 +143,12 @@ export interface ScoutStory {
   scrollStopperReason: string;
   verificationSource: string;
   url: string;
+}
+
+export interface SavedScoutStory {
+  id: string;
+  story: ScoutStory;
+  savedAt: string;
 }
 
 export interface StyleAnalysis {

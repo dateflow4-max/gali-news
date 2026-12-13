@@ -17,10 +17,12 @@ import { useToneCoach } from './hooks/useToneCoach';
 import { useVoiceInput } from './hooks/useVoiceInput';
 import type {
   AudienceTarget,
+  BrainAiProvider,
   BrainIngestJob,
   BrainIngestMode,
   BrainJournalEntry,
   BrainMemoryNode,
+  DurationMode,
   EditMessage,
   FormatStyle,
   HookOption,
@@ -29,6 +31,7 @@ import type {
   ProductionDeck,
   ResearchBriefing,
   SavedScript,
+  SavedScoutStory,
   ScoutStory,
   ScriptModeId,
   ScriptVibeId,
@@ -60,11 +63,14 @@ function buildBrainJobLabel(
 
 const STORAGE_KEYS = {
   SAVED_SCRIPTS: 'gali_saved_scripts_v1',
+  SAVED_SCOUT_STORIES: 'gali_saved_scout_stories_v1',
   MODE_VIBES: 'gali_mode_vibes_v1',
   BRAIN_MEMORIES: 'gali_brain_memories_v1',
   BRAIN_JOURNAL: 'gali_brain_journal_v1',
   BRAIN_VIDEOS: 'gali_brain_videos_v1',
   BRAIN_AUTO_LEARN: 'gali_brain_auto_learn_v1',
+  BRAIN_AI_PROVIDER: 'gali_brain_ai_provider_v1',
+  BRAIN_CUSTOM_MODEL: 'gali_brain_custom_model_v1',
   BRAIN_LAST_CYCLE: 'gali_brain_last_cycle_v1',
   BRAIN_LAST_ATTEMPT: 'gali_brain_last_attempt_v1',
   TONE_PROFILES: 'gali_tone_profiles_v1',
@@ -89,14 +95,27 @@ export default function App() {
   // Configurator state
   const [storyInput, setStoryInput] = useState('');
   const [workflowMode, setWorkflowMode] = useState<WorkflowMode>('guided');
+  const [durationMode, setDurationMode] = useState<DurationMode>('auto');
   const [durationSeconds, setDurationSeconds] = useState(60);
-  const [selectedMode, setSelectedMode] = useState<ScriptModeId>('smart-mode');
-  const [modeVibes, setModeVibes] = useState<Record<string, ScriptVibeId>>(() =>
-    readStorage<Record<string, ScriptVibeId>>(STORAGE_KEYS.MODE_VIBES, {})
-  );
-  const [selectedVibe, setSelectedVibe] = useState<ScriptVibeId>(() => {
-    const stored = readStorage<Record<string, ScriptVibeId>>(STORAGE_KEYS.MODE_VIBES, {});
-    return stored['smart-mode'] || 'Investigative';
+  const [selectedMode, setSelectedMode] = useState<ScriptModeId[]>(['smart-mode']);
+  const [modeVibes, setModeVibes] = useState<Record<string, ScriptVibeId[]>>(() => {
+    const raw = readStorage<Record<string, unknown>>(STORAGE_KEYS.MODE_VIBES, {});
+    const converted: Record<string, ScriptVibeId[]> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (Array.isArray(v)) {
+        converted[k] = v as ScriptVibeId[];
+      } else if (typeof v === 'string') {
+        converted[k] = [v as ScriptVibeId];
+      }
+    }
+    return converted;
+  });
+  const [selectedVibe, setSelectedVibe] = useState<ScriptVibeId[]>(() => {
+    const stored = readStorage<Record<string, unknown>>(STORAGE_KEYS.MODE_VIBES, {});
+    const v = stored['smart-mode'];
+    if (Array.isArray(v)) return v as ScriptVibeId[];
+    if (typeof v === 'string') return [v as ScriptVibeId];
+    return ['Investigative'];
   });
   const [audience, setAudience] = useState<AudienceTarget>('Global');
   const [formatStyle, setFormatStyle] = useState<FormatStyle>('caption-breaks');
@@ -122,6 +141,9 @@ export default function App() {
   // Saved library + Scout state
   const [savedScripts, setSavedScripts] = useState<SavedScript[]>(() =>
     readStorage<SavedScript[]>(STORAGE_KEYS.SAVED_SCRIPTS, [])
+  );
+  const [savedScoutStories, setSavedScoutStories] = useState<SavedScoutStory[]>(() =>
+    readStorage<SavedScoutStory[]>(STORAGE_KEYS.SAVED_SCOUT_STORIES, [])
   );
   const [isSavedDrawerOpen, setIsSavedDrawerOpen] = useState(false);
   const [isTeleprompterOpen, setIsTeleprompterOpen] = useState(false);
@@ -163,14 +185,57 @@ export default function App() {
     readStorage<LearnedToneProfile[]>(STORAGE_KEYS.TONE_PROFILES, DEFAULT_TONE_PROFILES)
   );
 
+  const [brainAiProvider, setBrainAiProvider] = useState<BrainAiProvider>(() =>
+    readStorage<BrainAiProvider>(STORAGE_KEYS.BRAIN_AI_PROVIDER, 'gemini-lite')
+  );
+  const [brainCustomModel, setBrainCustomModel] = useState<string>(() =>
+    readStorage<string>(STORAGE_KEYS.BRAIN_CUSTOM_MODEL, 'meta-llama/llama-3.3-70b-instruct:free')
+  );
+  const [providerAvailability, setProviderAvailability] = useState({
+    hasGemini: true,
+    hasOpenRouter: false,
+  });
+
+  useEffect(() => {
+    fetch('/api/brain/providers')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data) {
+          setProviderAvailability({
+            hasGemini: Boolean(data.hasGemini),
+            hasOpenRouter: Boolean(data.hasOpenRouter),
+          });
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.BRAIN_AI_PROVIDER, JSON.stringify(brainAiProvider));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [brainAiProvider]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.BRAIN_CUSTOM_MODEL, JSON.stringify(brainCustomModel));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [brainCustomModel]);
+
+  const getModesLabel = (ids: ScriptModeId[]) =>
+    ids
+      .map((id) => SCRIPT_MODES.find((m) => m.id === id)?.label || id)
+      .join(' + ');
+
   const voice = useVoiceInput();
   const toneCoach = useToneCoach({
     deckId: deck?.id,
-    vibe: deck?.resolvedVibe || selectedVibe,
-    mode:
-      deck?.resolvedMode ||
-      SCRIPT_MODES.find((m) => m.id === selectedMode)?.label ||
-      selectedMode,
+    vibe: deck?.resolvedVibe || (Array.isArray(selectedVibe) ? selectedVibe.join(' + ') : selectedVibe),
+    mode: deck?.resolvedMode || getModesLabel(selectedMode),
     hookText: deck?.hook,
     beats: deck?.scriptBeats,
     fullScript: deck?.fullScript,
@@ -184,6 +249,17 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [savedScripts]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        STORAGE_KEYS.SAVED_SCOUT_STORIES,
+        JSON.stringify(savedScoutStories)
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }, [savedScoutStories]);
 
   useEffect(() => {
     try {
@@ -279,6 +355,8 @@ export default function App() {
         body: JSON.stringify({
           existingTitles: brainMemoriesRef.current.map((m) => m.title),
           recentStoryTopics: savedScriptsRef.current.slice(0, 5).map((s) => s.deck.title),
+          aiProvider: brainAiProvider,
+          customModel: brainCustomModel,
         }),
         signal: controller.signal,
       });
@@ -305,7 +383,7 @@ export default function App() {
       learningInFlightRef.current = false;
       setIsLearningCycle(false);
     }
-  }, []);
+  }, [brainAiProvider, brainCustomModel]);
 
   // Token-safe auto-learn trigger when opening Creator Brain (max 1 attempt per 30 minutes, even on error)
   useEffect(() => {
@@ -459,7 +537,12 @@ export default function App() {
           const res = await fetch('/api/brain/ingest', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ mode, queryOrInput }),
+            body: JSON.stringify({
+              mode,
+              queryOrInput,
+              aiProvider: brainAiProvider,
+              customModel: brainCustomModel,
+            }),
             signal: controller.signal,
           });
           const data = await res.json();
@@ -499,7 +582,7 @@ export default function App() {
 
       return jobId;
     },
-    [applyBrainIngestPayload, createBrainJobId, updateBrainJob]
+    [applyBrainIngestPayload, brainAiProvider, brainCustomModel, createBrainJobId, updateBrainJob]
   );
 
   const handleBrainVideoUpload = useCallback(
@@ -645,15 +728,44 @@ export default function App() {
   );
 
   const handleSelectMode = (modeId: ScriptModeId) => {
-    setSelectedMode(modeId);
+    setSelectedMode((prev) => {
+      const exists = prev.includes(modeId);
+      let next: ScriptModeId[];
+      if (exists) {
+        if (prev.length === 1) return prev;
+        next = prev.filter((id) => id !== modeId);
+      } else {
+        next = [...prev, modeId];
+      }
+      if (next.length === 1) {
+        const meta = SCRIPT_MODES.find((m) => m.id === next[0]);
+        const remembered = modeVibes[next[0]];
+        setSelectedVibe(remembered || (meta?.defaultVibe ? [meta.defaultVibe] : ['Investigative']));
+      }
+      return next;
+    });
+  };
+
+  const handleSelectSingleMode = (modeId: ScriptModeId) => {
+    setSelectedMode([modeId]);
     const meta = SCRIPT_MODES.find((m) => m.id === modeId);
     const remembered = modeVibes[modeId];
-    setSelectedVibe(remembered || meta?.defaultVibe || 'Investigative');
+    setSelectedVibe(remembered || (meta?.defaultVibe ? [meta.defaultVibe] : ['Investigative']));
   };
 
   const handleSelectVibe = (vibe: ScriptVibeId) => {
-    setSelectedVibe(vibe);
-    setModeVibes((prev) => ({ ...prev, [selectedMode]: vibe }));
+    setSelectedVibe((prev) => {
+      const exists = prev.includes(vibe);
+      let next: ScriptVibeId[];
+      if (exists) {
+        if (prev.length === 1) return prev;
+        next = prev.filter((v) => v !== vibe);
+      } else {
+        next = [...prev, vibe];
+      }
+      setModeVibes((vm) => ({ ...vm, [selectedMode[0] || 'smart-mode']: next }));
+      return next;
+    });
   };
 
   const switchMobileTab = (tab: 'editor' | 'output') => {
@@ -680,8 +792,7 @@ export default function App() {
     setMobileTab('editor');
   };
 
-  const getModeLabel = (id: ScriptModeId) =>
-    SCRIPT_MODES.find((m) => m.id === id)?.label || id;
+  // Mode label helper defined above toneCoach
 
   const formatInterviewAnswers = () => {
     if (!briefing) return [];
@@ -714,7 +825,7 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             storyInput,
-            mode: getModeLabel(selectedMode),
+            mode: getModesLabel(selectedMode),
             audience,
           }),
         });
@@ -740,9 +851,10 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           storyInput,
-          mode: getModeLabel(selectedMode),
+          mode: getModesLabel(selectedMode),
           vibe: selectedVibe,
           durationSeconds,
+          autoDuration: durationMode === 'auto',
           audience,
           formatStyle,
           brainMemories: getActiveBrainPayload(),
@@ -775,7 +887,7 @@ export default function App() {
           briefing,
           answers: formatInterviewAnswers(),
           audience,
-          mode: getModeLabel(selectedMode),
+          mode: getModesLabel(selectedMode),
           vibe: selectedVibe,
           brainMemories: getActiveBrainPayload(),
         }),
@@ -808,9 +920,10 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           storyInput,
-          mode: getModeLabel(selectedMode),
+          mode: getModesLabel(selectedMode),
           vibe: selectedVibe,
           durationSeconds,
+          autoDuration: durationMode === 'auto',
           audience,
           formatStyle,
           selectedHook: selectedHookId === 'custom' ? '' : chosenOption?.hookText || '',
@@ -926,8 +1039,8 @@ export default function App() {
 
   const handleLoadSaved = (saved: SavedScript) => {
     setStoryInput(saved.storyInput);
-    setSelectedMode(saved.mode);
-    setSelectedVibe(saved.vibe);
+    setSelectedMode(Array.isArray(saved.mode) ? saved.mode : [saved.mode]);
+    setSelectedVibe(Array.isArray(saved.vibe) ? saved.vibe : [saved.vibe]);
     setDurationSeconds(saved.durationSeconds);
     setDeck(saved.deck);
     setBriefing(null);
@@ -936,6 +1049,20 @@ export default function App() {
     setEditMessages([]);
     setActiveSection('studio');
     setMobileTab('output');
+  };
+
+  const handleSaveScoutStory = (story: ScoutStory) => {
+    if (savedScoutStories.some((item) => item.story.id === story.id)) return;
+    const item: SavedScoutStory = {
+      id: `scout_save_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      story,
+      savedAt: new Date().toISOString(),
+    };
+    setSavedScoutStories((prev) => [item, ...prev]);
+  };
+
+  const handleDeleteSavedScoutStory = (id: string) => {
+    setSavedScoutStories((prev) => prev.filter((s) => s.id !== id));
   };
 
   const handleDeleteSaved = (id: string) => {
@@ -948,6 +1075,7 @@ export default function App() {
     globalCount: number;
     nicheTopic: string;
     nicheCount: number;
+    selectedCategories: string[];
   }) => {
     setScoutError(null);
     setIsScouting(true);
@@ -1050,10 +1178,13 @@ export default function App() {
                   onChangeStoryInput={setStoryInput}
                   workflowMode={workflowMode}
                   onChangeWorkflowMode={setWorkflowMode}
+                  durationMode={durationMode}
+                  onChangeDurationMode={setDurationMode}
                   durationSeconds={durationSeconds}
                   onChangeDurationSeconds={setDurationSeconds}
                   selectedMode={selectedMode}
                   onSelectMode={handleSelectMode}
+                  onSelectSingleMode={handleSelectSingleMode}
                   selectedVibe={selectedVibe}
                   onSelectVibe={handleSelectVibe}
                   audience={audience}
@@ -1166,10 +1297,13 @@ export default function App() {
         {activeSection === 'scout' && (
           <StoryScoutView
             stories={scoutStories}
+            savedScoutStories={savedScoutStories}
             isLoading={isScouting}
             error={scoutError}
             onRunScout={handleRunScout}
             onLoadStoryIntoStudio={handleLoadScoutStory}
+            onSaveScoutStory={handleSaveScoutStory}
+            onDeleteSavedScoutStory={handleDeleteSavedScoutStory}
           />
         )}
 
@@ -1180,6 +1314,11 @@ export default function App() {
             ingestedVideos={ingestedVideos}
             autoLearnEnabled={autoLearnEnabled}
             onToggleAutoLearn={setAutoLearnEnabled}
+            aiProvider={brainAiProvider}
+            onChangeAiProvider={setBrainAiProvider}
+            customModel={brainCustomModel}
+            onChangeCustomModel={setBrainCustomModel}
+            providerAvailability={providerAvailability}
             isLearningCycle={isLearningCycle}
             jobs={brainJobs}
             error={brainError}
@@ -1213,7 +1352,7 @@ export default function App() {
       <TeleprompterModal
         isOpen={isTeleprompterOpen}
         title={deck?.title || 'Teleprompter'}
-        vibe={deck?.resolvedVibe || selectedVibe}
+        vibe={deck?.resolvedVibe || (Array.isArray(selectedVibe) ? selectedVibe.join(' + ') : selectedVibe)}
         lines={deck?.scriptLines || []}
         toneCoach={toneCoach}
         onClose={() => setIsTeleprompterOpen(false)}
