@@ -1,0 +1,1223 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ConfiguratorColumn } from './components/ConfiguratorColumn';
+import { CreatorBrainView } from './components/CreatorBrainView';
+import { GuidedWorkflow } from './components/GuidedWorkflow';
+import { OutputDeck } from './components/OutputDeck';
+import { SavedScriptsDrawer } from './components/SavedScriptsDrawer';
+import { StoryScoutView } from './components/StoryScoutView';
+import { TeleprompterModal } from './components/TeleprompterModal';
+import { TopBar } from './components/TopBar';
+import {
+  DEFAULT_BRAIN_JOURNAL,
+  DEFAULT_BRAIN_MEMORIES,
+  DEFAULT_TONE_PROFILES,
+} from './data/brainDefaults';
+import { SCRIPT_MODES } from './data/studioConfig';
+import { useToneCoach } from './hooks/useToneCoach';
+import { useVoiceInput } from './hooks/useVoiceInput';
+import type {
+  AudienceTarget,
+  BrainIngestJob,
+  BrainIngestMode,
+  BrainJournalEntry,
+  BrainMemoryNode,
+  EditMessage,
+  FormatStyle,
+  HookOption,
+  IngestedVideoItem,
+  LearnedToneProfile,
+  ProductionDeck,
+  ResearchBriefing,
+  SavedScript,
+  ScoutStory,
+  ScriptModeId,
+  ScriptVibeId,
+  WorkflowMode,
+  WorkspaceSection,
+} from './types/studio';
+
+function buildBrainJobLabel(
+  mode: BrainIngestMode,
+  rawInput: string
+): string {
+  const clean = rawInput.trim();
+  if (mode === 'batch-links') {
+    const urls = clean.match(/https?:\/\/[^\s]+/gi) || [];
+    if (urls.length > 1) {
+      return `${urls.length} video links`;
+    }
+    if (urls.length === 1) {
+      try {
+        const u = new URL(urls[0]);
+        return `${u.hostname.replace(/^www\./, '')}${u.pathname.slice(0, 18)}`;
+      } catch {
+        return urls[0].slice(0, 32);
+      }
+    }
+  }
+  return clean.length > 34 ? `${clean.slice(0, 34)}…` : clean;
+}
+
+const STORAGE_KEYS = {
+  SAVED_SCRIPTS: 'gali_saved_scripts_v1',
+  MODE_VIBES: 'gali_mode_vibes_v1',
+  BRAIN_MEMORIES: 'gali_brain_memories_v1',
+  BRAIN_JOURNAL: 'gali_brain_journal_v1',
+  BRAIN_VIDEOS: 'gali_brain_videos_v1',
+  BRAIN_AUTO_LEARN: 'gali_brain_auto_learn_v1',
+  BRAIN_LAST_CYCLE: 'gali_brain_last_cycle_v1',
+  BRAIN_LAST_ATTEMPT: 'gali_brain_last_attempt_v1',
+  TONE_PROFILES: 'gali_tone_profiles_v1',
+};
+
+const AUTO_LEARN_COOLDOWN_MS = 30 * 60 * 1000; // 30 mins max frequency to protect API quota
+
+function readStorage<T>(key: string, fallback: T): T {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export default function App() {
+  const [activeSection, setActiveSection] = useState<WorkspaceSection>('studio');
+  const [mobileTab, setMobileTab] = useState<'editor' | 'output'>('editor');
+  const [hasUnreadOutput, setHasUnreadOutput] = useState(false);
+
+  // Configurator state
+  const [storyInput, setStoryInput] = useState('');
+  const [workflowMode, setWorkflowMode] = useState<WorkflowMode>('guided');
+  const [durationSeconds, setDurationSeconds] = useState(60);
+  const [selectedMode, setSelectedMode] = useState<ScriptModeId>('smart-mode');
+  const [modeVibes, setModeVibes] = useState<Record<string, ScriptVibeId>>(() =>
+    readStorage<Record<string, ScriptVibeId>>(STORAGE_KEYS.MODE_VIBES, {})
+  );
+  const [selectedVibe, setSelectedVibe] = useState<ScriptVibeId>(() => {
+    const stored = readStorage<Record<string, ScriptVibeId>>(STORAGE_KEYS.MODE_VIBES, {});
+    return stored['smart-mode'] || 'Investigative';
+  });
+  const [audience, setAudience] = useState<AudienceTarget>('Global');
+  const [formatStyle, setFormatStyle] = useState<FormatStyle>('caption-breaks');
+
+  // Guided workflow state
+  const [briefing, setBriefing] = useState<ResearchBriefing | null>(null);
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [selectedAngle, setSelectedAngle] = useState('');
+  const [hooks, setHooks] = useState<HookOption[]>([]);
+  const [selectedHookId, setSelectedHookId] = useState('');
+  const [customHook, setCustomHook] = useState('');
+
+  // Output deck + edit chat state
+  const [deck, setDeck] = useState<ProductionDeck | null>(null);
+  const [deckHistory, setDeckHistory] = useState<ProductionDeck[]>([]);
+  const [editMessages, setEditMessages] = useState<EditMessage[]>([]);
+  const [isLoading, setIsLoading] = useState(false);
+  const [loadingLabel, setLoadingLabel] = useState('Researching live sources...');
+  const [isLoadingHooks, setIsLoadingHooks] = useState(false);
+  const [isEditing, setIsEditing] = useState(false);
+  const [studioError, setStudioError] = useState<string | null>(null);
+
+  // Saved library + Scout state
+  const [savedScripts, setSavedScripts] = useState<SavedScript[]>(() =>
+    readStorage<SavedScript[]>(STORAGE_KEYS.SAVED_SCRIPTS, [])
+  );
+  const [isSavedDrawerOpen, setIsSavedDrawerOpen] = useState(false);
+  const [isTeleprompterOpen, setIsTeleprompterOpen] = useState(false);
+
+  const [scoutStories, setScoutStories] = useState<ScoutStory[]>([]);
+  const [isScouting, setIsScouting] = useState(false);
+  const [scoutError, setScoutError] = useState<string | null>(null);
+
+  // Creator Brain state
+  const [brainMemories, setBrainMemories] = useState<BrainMemoryNode[]>(() =>
+    readStorage<BrainMemoryNode[]>(STORAGE_KEYS.BRAIN_MEMORIES, DEFAULT_BRAIN_MEMORIES)
+  );
+  const [brainJournal, setBrainJournal] = useState<BrainJournalEntry[]>(() =>
+    readStorage<BrainJournalEntry[]>(STORAGE_KEYS.BRAIN_JOURNAL, DEFAULT_BRAIN_JOURNAL)
+  );
+  const [ingestedVideos, setIngestedVideos] = useState<IngestedVideoItem[]>(() =>
+    readStorage<IngestedVideoItem[]>(STORAGE_KEYS.BRAIN_VIDEOS, [])
+  );
+  const [autoLearnEnabled, setAutoLearnEnabled] = useState<boolean>(() =>
+    readStorage<boolean>(STORAGE_KEYS.BRAIN_AUTO_LEARN, false)
+  );
+  const [lastLearnedAt, setLastLearnedAt] = useState<string | null>(() =>
+    readStorage<string | null>(STORAGE_KEYS.BRAIN_LAST_CYCLE, null)
+  );
+  const [isLearningCycle, setIsLearningCycle] = useState(false);
+  const learningInFlightRef = useRef(false);
+  const lastAutoAttemptRef = useRef<number>(
+    readStorage<number>(STORAGE_KEYS.BRAIN_LAST_ATTEMPT, 0)
+  );
+  const brainMemoriesRef = useRef<BrainMemoryNode[]>(brainMemories);
+  brainMemoriesRef.current = brainMemories;
+  const savedScriptsRef = useRef<SavedScript[]>(savedScripts);
+  savedScriptsRef.current = savedScripts;
+  const [brainJobs, setBrainJobs] = useState<BrainIngestJob[]>([]);
+  const jobSeqRef = useRef(0);
+  const jobCancelMapRef = useRef<Map<string, () => void>>(new Map());
+  const [brainError, setBrainError] = useState<string | null>(null);
+  const [learnedToneProfiles, setLearnedToneProfiles] = useState<LearnedToneProfile[]>(() =>
+    readStorage<LearnedToneProfile[]>(STORAGE_KEYS.TONE_PROFILES, DEFAULT_TONE_PROFILES)
+  );
+
+  const voice = useVoiceInput();
+  const toneCoach = useToneCoach({
+    deckId: deck?.id,
+    vibe: deck?.resolvedVibe || selectedVibe,
+    mode:
+      deck?.resolvedMode ||
+      SCRIPT_MODES.find((m) => m.id === selectedMode)?.label ||
+      selectedMode,
+    hookText: deck?.hook,
+    beats: deck?.scriptBeats,
+    fullScript: deck?.fullScript,
+    learnedProfiles: learnedToneProfiles,
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.SAVED_SCRIPTS, JSON.stringify(savedScripts));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [savedScripts]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.MODE_VIBES, JSON.stringify(modeVibes));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [modeVibes]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.BRAIN_MEMORIES, JSON.stringify(brainMemories));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [brainMemories]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.BRAIN_JOURNAL, JSON.stringify(brainJournal));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [brainJournal]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.BRAIN_VIDEOS, JSON.stringify(ingestedVideos));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [ingestedVideos]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.BRAIN_AUTO_LEARN, JSON.stringify(autoLearnEnabled));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [autoLearnEnabled]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.BRAIN_LAST_CYCLE, JSON.stringify(lastLearnedAt));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [lastLearnedAt]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        STORAGE_KEYS.TONE_PROFILES,
+        JSON.stringify(learnedToneProfiles)
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [learnedToneProfiles]);
+
+  const getActiveBrainPayload = () => {
+    const pinned = brainMemories.filter((m) => m.pinned);
+    const others = brainMemories.filter((m) => !m.pinned);
+    return [...pinned, ...others].slice(0, 10).map((m) => ({
+      category: m.category,
+      title: m.title,
+      insight: m.insight,
+      exampleSnippet: m.exampleSnippet,
+    }));
+  };
+
+  const handleRunLearnCycle = useCallback(async () => {
+    if (learningInFlightRef.current) return;
+    learningInFlightRef.current = true;
+    const attemptNow = Date.now();
+    lastAutoAttemptRef.current = attemptNow;
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.BRAIN_LAST_ATTEMPT, JSON.stringify(attemptNow));
+    } catch {
+      // Ignore storage quota errors
+    }
+
+    setBrainError(null);
+    setIsLearningCycle(true);
+
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 35000);
+
+    try {
+      const res = await fetch('/api/brain/learn-cycle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          existingTitles: brainMemoriesRef.current.map((m) => m.title),
+          recentStoryTopics: savedScriptsRef.current.slice(0, 5).map((s) => s.deck.title),
+        }),
+        signal: controller.signal,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Learning cycle failed.');
+      if (data.newMemory) {
+        setBrainMemories((prev) => [data.newMemory as BrainMemoryNode, ...prev]);
+      }
+      if (data.journalEntry) {
+        setBrainJournal((prev) => [data.journalEntry as BrainJournalEntry, ...prev].slice(0, 30));
+      }
+      setLastLearnedAt(new Date().toISOString());
+    } catch (err) {
+      const isTimeout = err instanceof DOMException && err.name === 'AbortError';
+      setBrainError(
+        isTimeout
+          ? 'Learning cycle timed out after 35s. Please try again in a moment.'
+          : err instanceof Error
+            ? err.message
+            : 'Learning cycle failed.'
+      );
+    } finally {
+      window.clearTimeout(timeoutId);
+      learningInFlightRef.current = false;
+      setIsLearningCycle(false);
+    }
+  }, []);
+
+  // Token-safe auto-learn trigger when opening Creator Brain (max 1 attempt per 30 minutes, even on error)
+  useEffect(() => {
+    if (activeSection !== 'brain' || !autoLearnEnabled || learningInFlightRef.current) return;
+    const lastSuccessTs = lastLearnedAt ? new Date(lastLearnedAt).getTime() : 0;
+    const lastTs = Math.max(lastSuccessTs, lastAutoAttemptRef.current);
+    const elapsed = Date.now() - lastTs;
+    if (elapsed >= AUTO_LEARN_COOLDOWN_MS) {
+      void handleRunLearnCycle();
+    }
+  }, [activeSection, autoLearnEnabled, handleRunLearnCycle, lastLearnedAt]);
+
+  const createBrainJobId = useCallback((mode: BrainIngestMode) => {
+    jobSeqRef.current += 1;
+    const suffix =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID().slice(0, 8)
+        : `${Date.now()}_${jobSeqRef.current}`;
+    return `job_${mode}_${suffix}`;
+  }, []);
+
+  const updateBrainJob = useCallback(
+    (
+      jobId: string,
+      updater: Partial<BrainIngestJob> | ((curr: BrainIngestJob) => BrainIngestJob)
+    ) => {
+      setBrainJobs((prev) =>
+        prev.map((job) => {
+          if (job.id !== jobId) return job;
+          return typeof updater === 'function' ? updater(job) : { ...job, ...updater };
+        })
+      );
+    },
+    []
+  );
+
+  const dismissBrainJob = useCallback((jobId: string) => {
+    const cancelFn = jobCancelMapRef.current.get(jobId);
+    if (cancelFn) {
+      cancelFn();
+      jobCancelMapRef.current.delete(jobId);
+    }
+    setBrainJobs((prev) => prev.filter((job) => job.id !== jobId));
+  }, []);
+
+  const clearFinishedBrainJobs = useCallback(() => {
+    setBrainJobs((prev) => prev.filter((job) => job.status === 'running'));
+  }, []);
+
+  const applyBrainIngestPayload = useCallback(
+    (
+      jobId: string,
+      data: {
+        ingestedVideos?: IngestedVideoItem[];
+        newMemories?: BrainMemoryNode[];
+        journalEntry?: BrainJournalEntry;
+      }
+    ) => {
+      const idTag = jobId.slice(-8);
+      if (data.ingestedVideos?.length) {
+        const stampedVideos = data.ingestedVideos.map((v, idx) => ({
+          ...v,
+          id: `${v.id || 'vid'}_${idTag}_${idx}`,
+        }));
+        setIngestedVideos((prev) => [...stampedVideos, ...prev].slice(0, 60));
+      }
+      if (data.newMemories?.length) {
+        const stampedMemories = data.newMemories.map((m, idx) => ({
+          ...m,
+          id: `${m.id || 'mem'}_${idTag}_${idx}`,
+        }));
+        setBrainMemories((prev) => [...stampedMemories, ...prev]);
+      }
+      if (data.journalEntry) {
+        const stampedJournal: BrainJournalEntry = {
+          ...data.journalEntry,
+          id: `${data.journalEntry.id || 'journal'}_${idTag}`,
+        };
+        setBrainJournal((prev) => [stampedJournal, ...prev].slice(0, 40));
+      }
+    },
+    []
+  );
+
+  const handleBrainIngest = useCallback(
+    (
+      mode: 'creator-search' | 'batch-links' | 'transcripts',
+      queryOrInput: string
+    ): string => {
+      const jobId = createBrainJobId(mode);
+      const stageMessages =
+        mode === 'creator-search'
+          ? [
+              'Searching creator profile & clips...',
+              'Reading hooks & story structure...',
+              'Distilling creator instincts...',
+            ]
+          : mode === 'batch-links'
+            ? [
+                'Fetching video metadata...',
+                'Inspecting links & captions...',
+                'Saving patterns to Brain...',
+              ]
+            : [
+                'Reading transcript cadence...',
+                'Extracting tone & hooks...',
+                'Saving patterns to Brain...',
+              ];
+
+      const newJob: BrainIngestJob = {
+        id: jobId,
+        mode,
+        label: buildBrainJobLabel(mode, queryOrInput),
+        status: 'running',
+        progress: 14,
+        stageLabel: stageMessages[0],
+        error: null,
+        startedAt: new Date().toISOString(),
+      };
+
+      setBrainJobs((prev) => [newJob, ...prev].slice(0, 24));
+
+      const controller = new AbortController();
+      let timedOut = false;
+      const timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 45000);
+
+      const progressTimer = window.setInterval(() => {
+        updateBrainJob(jobId, (curr) => {
+          if (curr.status !== 'running') return curr;
+          const nextProgress = Math.min(90, curr.progress + (curr.progress < 50 ? 11 : 6));
+          const stageIdx = nextProgress < 42 ? 0 : nextProgress < 72 ? 1 : 2;
+          return {
+            ...curr,
+            progress: nextProgress,
+            stageLabel: stageMessages[stageIdx] || curr.stageLabel,
+          };
+        });
+      }, 900);
+
+      jobCancelMapRef.current.set(jobId, () => {
+        window.clearTimeout(timeoutId);
+        window.clearInterval(progressTimer);
+        controller.abort();
+      });
+
+      void (async () => {
+        try {
+          const res = await fetch('/api/brain/ingest', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode, queryOrInput }),
+            signal: controller.signal,
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Failed to absorb content.');
+
+          applyBrainIngestPayload(jobId, data);
+          updateBrainJob(jobId, {
+            status: 'done',
+            progress: 100,
+            stageLabel: `Added ${data.newMemories?.length || 1} instincts to Brain`,
+            error: null,
+            completedAt: new Date().toISOString(),
+          });
+        } catch (err) {
+          const isAbort = err instanceof DOMException && err.name === 'AbortError';
+          if (isAbort && !timedOut) {
+            return;
+          }
+          const msg = timedOut
+            ? 'Request timed out after 45s. Try one creator/fewer links or retry in a moment.'
+            : err instanceof Error
+              ? err.message
+              : 'Failed to absorb content.';
+          updateBrainJob(jobId, {
+            status: 'error',
+            progress: 0,
+            stageLabel: '',
+            error: msg,
+            completedAt: new Date().toISOString(),
+          });
+        } finally {
+          window.clearTimeout(timeoutId);
+          window.clearInterval(progressTimer);
+          jobCancelMapRef.current.delete(jobId);
+        }
+      })();
+
+      return jobId;
+    },
+    [applyBrainIngestPayload, createBrainJobId, updateBrainJob]
+  );
+
+  const handleBrainVideoUpload = useCallback(
+    (params: { file: File; creatorName: string; platform: string }): string => {
+      const mode: BrainIngestMode = 'video-upload';
+      const jobId = createBrainJobId(mode);
+      const label = params.creatorName
+        ? `${params.creatorName} (${params.file.name.slice(0, 18)})`
+        : params.file.name;
+
+      const newJob: BrainIngestJob = {
+        id: jobId,
+        mode,
+        label: label.length > 36 ? `${label.slice(0, 36)}…` : label,
+        status: 'running',
+        progress: 5,
+        stageLabel: 'Uploading video...',
+        error: null,
+        startedAt: new Date().toISOString(),
+      };
+
+      setBrainJobs((prev) => [newJob, ...prev].slice(0, 24));
+
+      const xhr = new XMLHttpRequest();
+      let analysisTimer: number | null = null;
+
+      const clearTimer = () => {
+        if (analysisTimer !== null) {
+          window.clearInterval(analysisTimer);
+          analysisTimer = null;
+        }
+      };
+
+      jobCancelMapRef.current.set(jobId, () => {
+        clearTimer();
+        xhr.abort();
+      });
+
+      xhr.open('POST', '/api/brain/ingest-video');
+      xhr.timeout = 120000;
+      xhr.setRequestHeader('Content-Type', params.file.type || 'video/mp4');
+      xhr.setRequestHeader('x-file-name', encodeURIComponent(params.file.name));
+      xhr.setRequestHeader('x-creator-name', params.creatorName || 'Uploaded Creator');
+      xhr.setRequestHeader('x-platform', params.platform || 'TikTok / YouTube');
+
+      xhr.upload.onprogress = (ev) => {
+        if (!ev.lengthComputable) return;
+        const uploadPct = Math.round((ev.loaded / ev.total) * 50);
+        updateBrainJob(jobId, {
+          status: 'running',
+          progress: Math.max(8, uploadPct),
+          stageLabel:
+            uploadPct >= 50
+              ? 'AI watching video & listening to delivery...'
+              : `Uploading video (${Math.round((ev.loaded / ev.total) * 100)}%)...`,
+        });
+
+        if (ev.loaded >= ev.total && analysisTimer === null) {
+          analysisTimer = window.setInterval(() => {
+            updateBrainJob(jobId, (curr) => {
+              if (curr.status !== 'running') return curr;
+              const nextP = Math.min(94, curr.progress + (curr.progress < 75 ? 5 : 2));
+              return {
+                ...curr,
+                progress: nextP,
+                stageLabel:
+                  nextP < 75
+                    ? 'Listening to vocal cadence & pauses...'
+                    : 'Extracting speaking style into Brain...',
+              };
+            });
+          }, 1100);
+        }
+      };
+
+      xhr.onload = () => {
+        clearTimer();
+        jobCancelMapRef.current.delete(jobId);
+        try {
+          const data = JSON.parse(xhr.responseText || '{}');
+          if (xhr.status < 200 || xhr.status >= 300) {
+            throw new Error(data.error || `Video analysis failed (${xhr.status}).`);
+          }
+          applyBrainIngestPayload(jobId, data);
+          const vid = data.ingestedVideos?.[0] as IngestedVideoItem | undefined;
+          if (vid?.learnedTakeaway) {
+            const newProfile: LearnedToneProfile = {
+              id: `tone_${Date.now()}_${jobId.slice(-6)}`,
+              name: vid.creator || params.creatorName || 'Uploaded Creator',
+              platform: params.platform || 'Video',
+              baseVoice: 'DylanStyle',
+              styleNotes: vid.learnedTakeaway,
+              createdAt: new Date().toISOString(),
+            };
+            setLearnedToneProfiles((prev) => [newProfile, ...prev].slice(0, 12));
+          }
+          updateBrainJob(jobId, {
+            status: 'done',
+            progress: 100,
+            stageLabel: `Learned ${data.newMemories?.length || 1} instincts from video`,
+            error: null,
+            completedAt: new Date().toISOString(),
+          });
+        } catch (err) {
+          updateBrainJob(jobId, {
+            status: 'error',
+            progress: 0,
+            stageLabel: '',
+            error: err instanceof Error ? err.message : 'Could not analyze video.',
+            completedAt: new Date().toISOString(),
+          });
+        }
+      };
+
+      xhr.onerror = () => {
+        clearTimer();
+        jobCancelMapRef.current.delete(jobId);
+        updateBrainJob(jobId, {
+          status: 'error',
+          progress: 0,
+          stageLabel: '',
+          error: 'Network error uploading video. Check connection and try again.',
+          completedAt: new Date().toISOString(),
+        });
+      };
+
+      xhr.ontimeout = () => {
+        clearTimer();
+        jobCancelMapRef.current.delete(jobId);
+        updateBrainJob(jobId, {
+          status: 'error',
+          progress: 0,
+          stageLabel: '',
+          error: 'Video analysis timed out after 120s. Try a shorter clip under 80 MB.',
+          completedAt: new Date().toISOString(),
+        });
+      };
+
+      xhr.send(params.file);
+      return jobId;
+    },
+    [applyBrainIngestPayload, createBrainJobId, updateBrainJob]
+  );
+
+  const handleSelectMode = (modeId: ScriptModeId) => {
+    setSelectedMode(modeId);
+    const meta = SCRIPT_MODES.find((m) => m.id === modeId);
+    const remembered = modeVibes[modeId];
+    setSelectedVibe(remembered || meta?.defaultVibe || 'Investigative');
+  };
+
+  const handleSelectVibe = (vibe: ScriptVibeId) => {
+    setSelectedVibe(vibe);
+    setModeVibes((prev) => ({ ...prev, [selectedMode]: vibe }));
+  };
+
+  const switchMobileTab = (tab: 'editor' | 'output') => {
+    setMobileTab(tab);
+    if (tab === 'output') {
+      setHasUnreadOutput(false);
+    }
+  };
+
+  const handleNewStory = () => {
+    voice.stopListening();
+    setStoryInput('');
+    setBriefing(null);
+    setAnswers({});
+    setSelectedAngle('');
+    setHooks([]);
+    setSelectedHookId('');
+    setCustomHook('');
+    setDeck(null);
+    setDeckHistory([]);
+    setEditMessages([]);
+    setStudioError(null);
+    setActiveSection('studio');
+    setMobileTab('editor');
+  };
+
+  const getModeLabel = (id: ScriptModeId) =>
+    SCRIPT_MODES.find((m) => m.id === id)?.label || id;
+
+  const formatInterviewAnswers = () => {
+    if (!briefing) return [];
+    return briefing.interviewQuestions
+      .map((q) => ({
+        question: q.question,
+        answer: (answers[q.id] || '').trim(),
+      }))
+      .filter((item) => item.answer.length > 0);
+  };
+
+  // Step 1 (Guided) or Quick Generate
+  const handlePrimaryGenerate = async () => {
+    if (!storyInput.trim()) return;
+    voice.stopListening();
+    setStudioError(null);
+    setIsLoading(true);
+    setMobileTab('output');
+    setHasUnreadOutput(false);
+
+    if (workflowMode === 'guided') {
+      setLoadingLabel('Searching live web sources & preparing 5 creator questions...');
+      setBriefing(null);
+      setHooks([]);
+      setSelectedHookId('');
+      setDeck(null);
+      try {
+        const res = await fetch('/api/research-briefing', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            storyInput,
+            mode: getModeLabel(selectedMode),
+            audience,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to research story.');
+        setBriefing(data as ResearchBriefing);
+        setAnswers({});
+        setSelectedAngle((data as ResearchBriefing).suggestedAngles?.[0] || '');
+      } catch (err) {
+        setStudioError(err instanceof Error ? err.message : 'Research request failed.');
+      } finally {
+        setIsLoading(false);
+      }
+      return;
+    }
+
+    setLoadingLabel('Researching story & building full production deck...');
+    setBriefing(null);
+    setHooks([]);
+    try {
+      const res = await fetch('/api/generate-script', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          storyInput,
+          mode: getModeLabel(selectedMode),
+          vibe: selectedVibe,
+          durationSeconds,
+          audience,
+          formatStyle,
+          brainMemories: getActiveBrainPayload(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to generate script.');
+      setDeck(data as ProductionDeck);
+      setDeckHistory([]);
+      setEditMessages([]);
+    } catch (err) {
+      setStudioError(err instanceof Error ? err.message : 'Script generation failed.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // Step 2 (Guided): Generate 5 Hooks
+  const handleGenerateHooks = async () => {
+    if (!briefing) return;
+    voice.stopListening();
+    setStudioError(null);
+    setIsLoadingHooks(true);
+    try {
+      const res = await fetch('/api/generate-hooks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          storyInput,
+          briefing,
+          answers: formatInterviewAnswers(),
+          audience,
+          mode: getModeLabel(selectedMode),
+          vibe: selectedVibe,
+          brainMemories: getActiveBrainPayload(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to generate 5 hooks.');
+      const generatedHooks = (data.hooks || []) as HookOption[];
+      setHooks(generatedHooks);
+      if (generatedHooks[0]) {
+        setSelectedHookId(generatedHooks[0].id);
+      }
+    } catch (err) {
+      setStudioError(err instanceof Error ? err.message : 'Hook generation failed.');
+    } finally {
+      setIsLoadingHooks(false);
+    }
+  };
+
+  // Step 3 (Guided): Build Final Script from chosen Hook + 5 Answers
+  const handleBuildFinalScript = async () => {
+    if (!briefing) return;
+    voice.stopListening();
+    setStudioError(null);
+    setIsLoading(true);
+    setLoadingLabel('Writing script, 5 hashtags, 10 captions & video/B-roll links...');
+    try {
+      const chosenOption = hooks.find((h) => h.id === selectedHookId);
+      const res = await fetch('/api/generate-script', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          storyInput,
+          mode: getModeLabel(selectedMode),
+          vibe: selectedVibe,
+          durationSeconds,
+          audience,
+          formatStyle,
+          selectedHook: selectedHookId === 'custom' ? '' : chosenOption?.hookText || '',
+          customHook: selectedHookId === 'custom' ? customHook : '',
+          selectedAngle,
+          briefing,
+          answers: formatInterviewAnswers(),
+          brainMemories: getActiveBrainPayload(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to build script.');
+      setDeck(data as ProductionDeck);
+      setDeckHistory([]);
+      setEditMessages([]);
+    } catch (err) {
+      setStudioError(err instanceof Error ? err.message : 'Final script build failed.');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  // Edit Chat Handler
+  const handleSendEdit = async (instruction: string) => {
+    if (!deck) return;
+    voice.stopListening();
+    setStudioError(null);
+    setIsEditing(true);
+
+    const userMsg: EditMessage = {
+      id: `msg_u_${Date.now()}`,
+      role: 'user',
+      text: instruction,
+      timestamp: new Date().toISOString(),
+    };
+    setEditMessages((prev) => [...prev, userMsg]);
+
+    try {
+      const res = await fetch('/api/edit-script', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currentDeck: deck,
+          editInstruction: instruction,
+          formatStyle,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to apply edit.');
+
+      setDeckHistory((prev) => [...prev, deck]);
+      setDeck((prev) =>
+        prev
+          ? {
+              ...prev,
+              hook: data.hook,
+              scriptBeats: data.scriptBeats,
+              scriptLines: data.scriptLines,
+              fullScript: data.fullScript,
+              wordCount: data.wordCount,
+              estimatedSeconds: data.estimatedSeconds,
+            }
+          : prev
+      );
+
+      const assistantMsg: EditMessage = {
+        id: `msg_a_${Date.now()}`,
+        role: 'assistant',
+        text: data.changeNote || 'Updated script.',
+        timestamp: new Date().toISOString(),
+      };
+      setEditMessages((prev) => [...prev, assistantMsg]);
+    } catch (err) {
+      setStudioError(err instanceof Error ? err.message : 'Edit failed.');
+    } finally {
+      setIsEditing(false);
+    }
+  };
+
+  const handleUndoEdit = () => {
+    if (deckHistory.length === 0) return;
+    const previous = deckHistory[deckHistory.length - 1];
+    setDeck(previous);
+    setDeckHistory((prev) => prev.slice(0, -1));
+    setEditMessages((prev) => [
+      ...prev,
+      {
+        id: `msg_undo_${Date.now()}`,
+        role: 'assistant',
+        text: 'Reverted to previous script version.',
+        timestamp: new Date().toISOString(),
+      },
+    ]);
+  };
+
+  const isCurrentDeckSaved = Boolean(
+    deck && savedScripts.some((item) => item.deck.id === deck.id)
+  );
+
+  const handleSaveDeck = () => {
+    if (!deck || isCurrentDeckSaved) return;
+    const entry: SavedScript = {
+      id: `saved_${Date.now()}`,
+      deck,
+      storyInput,
+      mode: selectedMode,
+      vibe: selectedVibe,
+      durationSeconds,
+      savedAt: new Date().toISOString(),
+    };
+    setSavedScripts((prev) => [entry, ...prev].slice(0, 30));
+  };
+
+  const handleLoadSaved = (saved: SavedScript) => {
+    setStoryInput(saved.storyInput);
+    setSelectedMode(saved.mode);
+    setSelectedVibe(saved.vibe);
+    setDurationSeconds(saved.durationSeconds);
+    setDeck(saved.deck);
+    setBriefing(null);
+    setHooks([]);
+    setDeckHistory([]);
+    setEditMessages([]);
+    setActiveSection('studio');
+    setMobileTab('output');
+  };
+
+  const handleDeleteSaved = (id: string) => {
+    setSavedScripts((prev) => prev.filter((s) => s.id !== id));
+  };
+
+  const handleRunScout = async (params: {
+    localRegion: string;
+    localCount: number;
+    globalCount: number;
+    nicheTopic: string;
+    nicheCount: number;
+  }) => {
+    setScoutError(null);
+    setIsScouting(true);
+    try {
+      const res = await fetch('/api/scout-stories', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Story scouting failed.');
+      setScoutStories(data.stories || []);
+    } catch (err) {
+      setScoutError(err instanceof Error ? err.message : 'Story scouting failed.');
+    } finally {
+      setIsScouting(false);
+    }
+  };
+
+  const handleLoadScoutStory = (story: ScoutStory) => {
+    const combined = `${story.headline}\n\n${story.summary}\nAngle: ${story.strongestAngle}\nSource: ${story.verificationSource} (${story.url})`;
+    setStoryInput(combined);
+    setBriefing(null);
+    setHooks([]);
+    setDeck(null);
+    setActiveSection('studio');
+    setMobileTab('editor');
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#0E0F12] text-zinc-100 overflow-x-hidden">
+      <TopBar
+        activeSection={activeSection}
+        onSelectSection={setActiveSection}
+        savedCount={savedScripts.length}
+        brainCount={brainMemories.length}
+        onOpenSaved={() => setIsSavedDrawerOpen(true)}
+        onNewStory={handleNewStory}
+      />
+
+      <main className="max-w-7xl mx-auto w-full px-4 sm:px-6 py-5 sm:py-6 flex-1 min-w-0">
+        {voice.voiceError && (
+          <div className="mb-4 flex items-center justify-between gap-4 bg-amber-400/10 border border-amber-400/30 rounded-lg px-4 py-2.5 text-xs text-amber-200">
+            <span>{voice.voiceError}</span>
+            <button
+              type="button"
+              onClick={voice.clearVoiceError}
+              className="underline cursor-pointer shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {activeSection === 'studio' && (
+          <>
+            {/* Mobile Tab Switcher under lg */}
+            <div className="lg:hidden mb-4 flex items-center gap-1 p-1 bg-[#16181D] border border-white/8 rounded-lg">
+              <button
+                id="tab-editor-btn"
+                type="button"
+                onClick={() => switchMobileTab('editor')}
+                className={`flex-1 py-2.5 min-h-[44px] px-3 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                  mobileTab === 'editor'
+                    ? 'bg-[#1E2128] text-zinc-100 border border-white/10'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                Configure
+              </button>
+              <button
+                id="tab-output-btn"
+                type="button"
+                onClick={() => switchMobileTab('output')}
+                className={`flex-1 py-2.5 min-h-[44px] px-3 rounded-md text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 cursor-pointer ${
+                  mobileTab === 'output'
+                    ? 'bg-[#1E2128] text-zinc-100 border border-white/10'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <span>Output</span>
+                {hasUnreadOutput && (
+                  <span
+                    id="tab-output-badge"
+                    className="w-2 h-2 rounded-full bg-amber-400"
+                    aria-hidden="true"
+                  />
+                )}
+              </button>
+            </div>
+
+            {/* Desktop 12-Column Split */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              <div
+                id="left-editor-col"
+                className={`lg:col-span-5 min-w-0 ${mobileTab === 'output' ? 'mobile-hidden' : ''}`}
+              >
+                <ConfiguratorColumn
+                  storyInput={storyInput}
+                  onChangeStoryInput={setStoryInput}
+                  workflowMode={workflowMode}
+                  onChangeWorkflowMode={setWorkflowMode}
+                  durationSeconds={durationSeconds}
+                  onChangeDurationSeconds={setDurationSeconds}
+                  selectedMode={selectedMode}
+                  onSelectMode={handleSelectMode}
+                  selectedVibe={selectedVibe}
+                  onSelectVibe={handleSelectVibe}
+                  audience={audience}
+                  onChangeAudience={setAudience}
+                  formatStyle={formatStyle}
+                  onChangeFormatStyle={setFormatStyle}
+                  onPrimaryAction={handlePrimaryGenerate}
+                  isLoading={isLoading}
+                  isVoiceActive={voice.activeFieldId === 'story-input'}
+                  isVoiceSupported={voice.isSupported}
+                  onToggleStoryVoice={() =>
+                    voice.toggleListening('story-input', (spoken) =>
+                      setStoryInput((prev) => (prev ? `${prev} ${spoken}` : spoken))
+                    )
+                  }
+                />
+              </div>
+
+              <div
+                id="right-output-col"
+                className={`lg:col-span-7 min-w-0 space-y-6 ${
+                  mobileTab === 'editor' ? 'mobile-hidden' : ''
+                }`}
+              >
+                {studioError && (
+                  <div className="bg-red-500/10 border border-red-500/35 rounded-xl px-4 py-3 flex items-center justify-between gap-4 text-xs text-red-300">
+                    <span>{studioError}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (briefing && hooks.length > 0) {
+                          handleBuildFinalScript();
+                        } else if (briefing) {
+                          handleGenerateHooks();
+                        } else {
+                          handlePrimaryGenerate();
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-md bg-red-500/20 border border-red-400/40 text-red-100 font-semibold hover:bg-red-500/30 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+
+                {workflowMode === 'guided' && briefing && !deck && !isLoading && (
+                  <GuidedWorkflow
+                    briefing={briefing}
+                    answers={answers}
+                    onChangeAnswer={(qId, val) =>
+                      setAnswers((prev) => ({ ...prev, [qId]: val }))
+                    }
+                    selectedAngle={selectedAngle}
+                    onSelectAngle={setSelectedAngle}
+                    audience={audience}
+                    onChangeAudience={setAudience}
+                    hooks={hooks}
+                    selectedHookId={selectedHookId}
+                    onSelectHookId={setSelectedHookId}
+                    customHook={customHook}
+                    onChangeCustomHook={setCustomHook}
+                    onGenerateHooks={handleGenerateHooks}
+                    onBuildFinalScript={handleBuildFinalScript}
+                    isLoadingHooks={isLoadingHooks}
+                    isLoadingScript={isLoading}
+                    activeVoiceFieldId={voice.activeFieldId}
+                    interimText={voice.interimText}
+                    isVoiceSupported={voice.isSupported}
+                    onToggleQuestionVoice={(qId) =>
+                      voice.toggleListening(`question_${qId}`, (spoken) =>
+                        setAnswers((prev) => ({
+                          ...prev,
+                          [qId]: prev[qId] ? `${prev[qId]} ${spoken}` : spoken,
+                        }))
+                      )
+                    }
+                    onResetGuided={() => {
+                      setBriefing(null);
+                      setHooks([]);
+                    }}
+                  />
+                )}
+
+                {(deck || isLoading || !(workflowMode === 'guided' && briefing)) && (
+                  <OutputDeck
+                    deck={deck}
+                    isLoading={isLoading}
+                    loadingLabel={loadingLabel}
+                    editMessages={editMessages}
+                    onSendEdit={handleSendEdit}
+                    isEditing={isEditing}
+                    canUndoEdit={deckHistory.length > 0}
+                    onUndoEdit={handleUndoEdit}
+                    onSaveDeck={handleSaveDeck}
+                    isSaved={isCurrentDeckSaved}
+                    onOpenTeleprompter={() => setIsTeleprompterOpen(true)}
+                    activeVoiceFieldId={voice.activeFieldId}
+                    isVoiceSupported={voice.isSupported}
+                    onToggleEditVoice={(onTranscript) =>
+                      voice.toggleListening('edit-chat', onTranscript)
+                    }
+                    toneCoach={toneCoach}
+                  />
+                )}
+              </div>
+            </div>
+          </>
+        )}
+
+        {activeSection === 'scout' && (
+          <StoryScoutView
+            stories={scoutStories}
+            isLoading={isScouting}
+            error={scoutError}
+            onRunScout={handleRunScout}
+            onLoadStoryIntoStudio={handleLoadScoutStory}
+          />
+        )}
+
+        {activeSection === 'brain' && (
+          <CreatorBrainView
+            memories={brainMemories}
+            journal={brainJournal}
+            ingestedVideos={ingestedVideos}
+            autoLearnEnabled={autoLearnEnabled}
+            onToggleAutoLearn={setAutoLearnEnabled}
+            isLearningCycle={isLearningCycle}
+            jobs={brainJobs}
+            error={brainError}
+            onClearError={() => setBrainError(null)}
+            lastLearnedAt={lastLearnedAt}
+            onRunLearnCycle={handleRunLearnCycle}
+            onIngest={handleBrainIngest}
+            onIngestVideo={handleBrainVideoUpload}
+            onDismissJob={dismissBrainJob}
+            onClearFinishedJobs={clearFinishedBrainJobs}
+            onTogglePinMemory={(id) =>
+              setBrainMemories((prev) =>
+                prev.map((m) => (m.id === id ? { ...m, pinned: !m.pinned } : m))
+              )
+            }
+            onDeleteMemory={(id) =>
+              setBrainMemories((prev) => prev.filter((m) => m.id !== id))
+            }
+          />
+        )}
+      </main>
+
+      <SavedScriptsDrawer
+        isOpen={isSavedDrawerOpen}
+        scripts={savedScripts}
+        onClose={() => setIsSavedDrawerOpen(false)}
+        onLoad={handleLoadSaved}
+        onDelete={handleDeleteSaved}
+      />
+
+      <TeleprompterModal
+        isOpen={isTeleprompterOpen}
+        title={deck?.title || 'Teleprompter'}
+        vibe={deck?.resolvedVibe || selectedVibe}
+        lines={deck?.scriptLines || []}
+        toneCoach={toneCoach}
+        onClose={() => setIsTeleprompterOpen(false)}
+      />
+    </div>
+  );
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Gali News Studio",
+  "description": "Short-form creator newsroom for live-researched TikTok scripts, 5-hook picking, voice-guided interviews, captions, 5 hashtags, and source proof assets.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

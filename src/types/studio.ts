@@ -1,0 +1,228 @@
+export type ScriptModeId =
+  | 'breaking-news'
+  | 'rapid-fire'
+  | 'dot-connect'
+  | 'world-gone-wild'
+  | 'crisis-ground'
+  | 'scale-story'
+  | 'record-breaker'
+  | 'political-chess'
+  | 'story-discovery'
+  | 'smart-mode';
+
+export type ScriptVibeId =
+  | 'Hype'
+  | 'Shocked'
+  | 'Serious'
+  | 'Funny'
+  | 'Emotional'
+  | 'Unhinged'
+  | 'Calm'
+  | 'Angry'
+  | 'Deadpan'
+  | 'Disbelief'
+  | 'Investigative'
+  | 'Haunted';
+
+export type AudienceTarget = 'Global' | 'Uganda' | 'Both';
+
+export type FormatStyle = 'caption-breaks' | 'paragraphs';
+
+export type WorkflowMode = 'guided' | 'quick';
+
+export type WorkspaceSection = 'studio' | 'scout' | 'brain';
+
+export interface GroundingSource {
+  title: string;
+  url: string;
+}
+
+export interface InterviewQuestion {
+  id: string;
+  question: string;
+  placeholder: string;
+}
+
+export interface ResearchBriefing {
+  headline: string;
+  summary: string;
+  keyFacts: string[];
+  onlineReactions: string[];
+  suggestedAngles: string[];
+  interviewQuestions: InterviewQuestion[];
+  sources: GroundingSource[];
+  searchUsed?: boolean;
+  researchedAt?: string;
+}
+
+export interface HookOption {
+  id: string;
+  styleLabel: string;
+  hookText: string;
+  whyItWorks: string;
+}
+
+export interface ScriptSourceItem {
+  title: string;
+  outlet: string;
+  url: string;
+  handleOrTag: string;
+  usageNote: string;
+  platform?: string;
+}
+
+export interface EditingAssetItem {
+  assetType: string;
+  overlayLabel: string;
+  searchQueryOrClip: string;
+  timingCue: string;
+  quickLinks?: Array<{ platform: string; url: string }>;
+}
+
+export interface ScriptBeat {
+  timeRange: string;
+  text: string;
+  cue?: 'PAUSE' | 'FAST JUMP' | 'CUT' | 'NONE';
+  brollCue?: string;
+}
+
+export interface ProductionDeck {
+  id: string;
+  title: string;
+  resolvedMode: string;
+  resolvedVibe: string;
+  audience: AudienceTarget;
+  hook: string;
+  scriptBeats?: ScriptBeat[];
+  scriptLines: string[];
+  fullScript: string;
+  wordCount: number;
+  estimatedSeconds: number;
+  hashtags: string[];
+  captions: string[];
+  sources: ScriptSourceItem[];
+  editingAssets: EditingAssetItem[];
+  footageSearchLinks?: Array<{ platform: string; label: string; url: string }>;
+  searchUsed?: boolean;
+  createdAt: string;
+}
+
+export interface EditMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: string;
+}
+
+export interface SavedScript {
+  id: string;
+  deck: ProductionDeck;
+  storyInput: string;
+  mode: ScriptModeId;
+  vibe: ScriptVibeId;
+  durationSeconds: number;
+  savedAt: string;
+}
+
+export interface ScoutStory {
+  id: string;
+  category: string;
+  headline: string;
+  summary: string;
+  strongestAngle: string;
+  scrollStopperReason: string;
+  verificationSource: string;
+  url: string;
+}
+
+export interface StyleAnalysis {
+  id: string;
+  label: string;
+  hookType: string;
+  hookBreakdown: string;
+  pacingAndLineRhythm: string;
+  researchDepthChain: string;
+  contrastAndCloser: string;
+  reusableTemplate: string;
+  createdAt: string;
+}
+
+export type BrainCategory =
+  | 'Hook Instinct'
+  | 'Consequence Chain'
+  | 'Contrast & Scale'
+  | 'Tone & Humor'
+  | 'Pacing & Rhythm'
+  | 'Creator Voice';
+
+export interface BrainMemoryNode {
+  id: string;
+  category: BrainCategory;
+  title: string;
+  insight: string;
+  exampleSnippet: string;
+  sourceName: string;
+  pinned: boolean;
+  createdAt: string;
+}
+
+export interface BrainJournalEntry {
+  id: string;
+  summary: string;
+  discoveredTrend: string;
+  newPatternTitle: string;
+  timestamp: string;
+}
+
+export interface IngestedVideoItem {
+  id: string;
+  url?: string;
+  creator: string;
+  title: string;
+  extractedText: string;
+  learnedTakeaway: string;
+  ingestedAt: string;
+}
+
+export type ToneVoiceId =
+  | 'DylanStyle'
+  | 'Puck'
+  | 'Fenrir'
+  | 'Kore'
+  | 'Charon'
+  | 'Zephyr';
+
+export type ToneIntensity = 'subtle' | 'natural' | 'full-send';
+
+export interface ToneCoachPreset {
+  voiceName: ToneVoiceId;
+  label: string;
+  trait: string;
+}
+
+export interface LearnedToneProfile {
+  id: string;
+  name: string;
+  platform: string;
+  baseVoice: ToneVoiceId;
+  styleNotes: string;
+  createdAt: string;
+}
+
+export type BrainIngestMode =
+  | 'creator-search'
+  | 'batch-links'
+  | 'video-upload'
+  | 'transcripts';
+
+export interface BrainIngestJob {
+  id: string;
+  mode: BrainIngestMode;
+  label: string;
+  status: 'running' | 'done' | 'error';
+  progress: number;
+  stageLabel: string;
+  error: string | null;
+  startedAt: string;
+  completedAt?: string;
+}
