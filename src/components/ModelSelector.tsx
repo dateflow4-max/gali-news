@@ -50,7 +50,7 @@ export function ModelSelector({
             {providerAvailability.hasGemini ? '' : ' — Needs GEMINI_API_KEY'}
           </option>
           <option value="openrouter-deepseek">
-            OpenRouter · DeepSeek Chat (Saves Gemini tokens)
+            OpenRouter · Free Pool (Llama 3.3 / DeepSeek :free)
             {providerAvailability.hasOpenRouter ? '' : ' — Needs OPENROUTER_API_KEY'}
           </option>
           <option value="openrouter-custom">

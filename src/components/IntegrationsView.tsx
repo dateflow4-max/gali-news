@@ -5,6 +5,8 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Database,
+  Download,
   ExternalLink,
   Eye,
   Heart,
@@ -18,6 +20,7 @@ import {
   Share2,
   ShieldCheck,
   Trash2,
+  Upload,
   Webhook,
   Wrench,
 } from 'lucide-react';
@@ -58,6 +61,21 @@ interface IntegrationsViewProps {
   onLoadWebhookIntoStudio: (item: InboundWebhookItem) => void;
   webhookStatusMsg: string | null;
   webhookError: string | null;
+  onPingSupabase: () => Promise<void>;
+  isPingingSupabase: boolean;
+  supabaseStatusMsg: string | null;
+  supabaseError: string | null;
+  onSyncWorkspaceToSupabase: () => Promise<void>;
+  onDownloadSupabaseSql: () => void;
+  onExportWorkspaceJson: () => void;
+  onImportWorkspaceJson: (file: File) => Promise<void>;
+  workspaceCounts: {
+    scripts: number;
+    stories: number;
+    memories: number;
+    videos: number;
+    tones: number;
+  };
 }
 
 const ENV_TEMPLATE = `# Required Core AI Engine
@@ -74,7 +92,14 @@ GROQ_API_KEY=""
 TOKSCRIPT_TOKENS=""
 
 # Incoming Webhook Secret (optional header x-webhook-secret)
-WEBHOOK_SECRET=""`;
+WEBHOOK_SECRET=""
+
+# Supabase Cloud DB + Daily Keep-Alive (optional — run supabase/schema.sql first)
+SUPABASE_URL=""
+SUPABASE_SERVICE_ROLE_KEY=""
+
+# YouTube TranscriptAPI (youtubetotranscript.com / transcriptapi.com)
+TRANSCRIPT_API_KEY=""`;
 
 function formatCompactCount(val?: number | null): string {
   if (val === undefined || val === null) return '—';
@@ -119,6 +144,15 @@ export function IntegrationsView({
   onLoadWebhookIntoStudio,
   webhookStatusMsg,
   webhookError,
+  onPingSupabase,
+  isPingingSupabase,
+  supabaseStatusMsg,
+  supabaseError,
+  onSyncWorkspaceToSupabase,
+  onDownloadSupabaseSql,
+  onExportWorkspaceJson,
+  onImportWorkspaceJson,
+  workspaceCounts,
 }: IntegrationsViewProps) {
   const [accountLabel, setAccountLabel] = useState('');
   const [inspectInput, setInspectInput] = useState('');
@@ -192,6 +226,18 @@ export function IntegrationsView({
       envVar: 'TOKSCRIPT_TOKENS / OAuth',
       active: tokscriptAccounts.length > 0,
       note: `${tokscriptAccounts.length} account slot(s) configured (${readySlotsCount} ready)`,
+    },
+    {
+      name: 'Supabase Cloud DB',
+      envVar: 'SUPABASE_URL + SERVICE_ROLE_KEY',
+      active: Boolean(providerAvailability.hasSupabase),
+      note: 'Syncs saved scripts, stories & Brain memories + daily keep-alive cron',
+    },
+    {
+      name: 'YouTube TranscriptAPI',
+      envVar: 'TRANSCRIPT_API_KEY',
+      active: Boolean(providerAvailability.hasTranscriptApi),
+      note: 'Live YouTube transcripts, channel uploads & views via youtubetotranscript.com',
     },
   ];
 
@@ -392,7 +438,9 @@ export function IntegrationsView({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <span className="text-[11px] text-zinc-500">
               {tokscriptMetaNote ||
-                'Uses rotating TokScript MCP slots when connected, or public search preview otherwise.'}
+                (providerAvailability.hasTranscriptApi
+                  ? 'YouTube TranscriptAPI is active for YouTube URLs, channels & keyword search (plus TokScript MCP for TikTok/IG when connected).'
+                  : 'Uses rotating TokScript MCP slots when connected, TranscriptAPI for YouTube when configured, or public preview otherwise.')}
             </span>
             <button
               type="submit"
@@ -676,29 +724,168 @@ export function IntegrationsView({
 
             <div className="bg-[#0E0F12] border border-white/8 rounded-lg p-3.5 space-y-1.5">
               <p className="font-semibold text-zinc-100">
-                2. About ChatGPT / Claude Web Sessions
+                2. Why ChatGPT Login Sessions Can&apos;t Replace API Keys
               </p>
               <p className="text-zinc-400">
-                Modern browsers strictly block any website from reading another site&apos;s login
-                cookies (such as <span className="font-mono text-zinc-300">chatgpt.com</span>), and
-                OpenAI does not expose ChatGPT Plus subscriptions via browser OAuth to third-party
-                apps. To use GPT, Claude, DeepSeek, or Groq models inside Studio, add their server
-                keys in <span className="font-mono text-zinc-300">.env</span> or Settings → Secrets,
-                or connect TokScript MCP directly inside ChatGPT Connectors.
+                Web browsers isolate cookies per site, so your app on Netlify or AI Studio cannot
+                read or reuse a <span className="font-mono text-zinc-300">chatgpt.com</span>{' '}
+                login session. For free/low-cost AI inside your own app without paying OpenAI, set{' '}
+                <span className="font-mono text-zinc-300">GEMINI_API_KEY</span>,{' '}
+                <span className="font-mono text-zinc-300">GROQ_API_KEY</span>, or{' '}
+                <span className="font-mono text-zinc-300">OPENROUTER_API_KEY</span> (`:free`
+                models) in Netlify Environment Variables.
               </p>
             </div>
 
             <div className="bg-[#0E0F12] border border-white/8 rounded-lg p-3.5 space-y-1.5">
-              <p className="font-semibold text-zinc-100">3. GitHub Push Ready</p>
+              <p className="font-semibold text-zinc-100">3. Netlify &amp; Supabase Ready</p>
               <p className="text-zinc-400">
-                API keys are never stored in browser <span className="font-mono">localStorage</span>{' '}
-                or pushed in source files. Everything reads from{' '}
-                <span className="font-mono text-zinc-300">process.env</span> on the backend and uses{' '}
-                <span className="font-mono text-zinc-300">.env.example</span> as the setup blueprint.
+                Includes <span className="font-mono text-zinc-300">netlify.toml</span>, serverless
+                API routing (<span className="font-mono text-zinc-300">netlify/functions/api.ts</span>),{' '}
+                <span className="font-mono text-zinc-300">supabase/schema.sql</span>, and a daily{' '}
+                <span className="font-mono text-zinc-300">08:00 UTC</span> Supabase keep-alive job.
               </p>
             </div>
           </div>
         </div>
+      </section>
+
+      {/* Section 2.5: Netlify & Supabase Cloud Sync + Daily Keep-Alive */}
+      <section className="bg-[#16181D] border border-white/8 rounded-xl p-5 sm:p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Database className="w-4 h-4 text-amber-400" />
+              <h2 className="text-base font-display font-semibold text-zinc-100">
+                Netlify + Supabase Cloud Storage &amp; Daily Keep-Alive
+              </h2>
+              <span
+                className={`text-[10px] font-mono px-2 py-0.5 rounded ${
+                  providerAvailability.hasSupabase
+                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35'
+                    : 'bg-white/5 text-zinc-400 border border-white/10'
+                }`}
+              >
+                {providerAvailability.hasSupabase ? 'CONNECTED' : 'NOT SET'}
+              </span>
+            </div>
+            <p className="text-xs text-zinc-400">
+              AI Studio Secrets stay private here and do not copy to GitHub/Netlify. Add your keys
+              in <span className="text-zinc-200">Netlify → Site configuration → Environment variables</span>{' '}
+              when deploying.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onPingSupabase}
+            disabled={isPingingSupabase}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0E0F12] border border-amber-400/45 text-xs font-medium text-amber-200 hover:bg-amber-400/10 disabled:opacity-50 cursor-pointer"
+          >
+            {isPingingSupabase ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5" />
+            )}
+            Test Supabase Keep-Alive Now
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          <div className="bg-[#0E0F12] border border-white/8 rounded-lg p-3.5 space-y-1">
+            <div className="font-semibold text-zinc-200">Step 1 · Run SQL in Supabase</div>
+            <p className="text-zinc-400 leading-relaxed">
+              Paste <span className="font-mono text-zinc-300">supabase/schema.sql</span> into your
+              Supabase SQL Editor and run it once to create{' '}
+              <span className="font-mono text-zinc-300">studio_state</span> and{' '}
+              <span className="font-mono text-zinc-300">studio_keepalive</span>.
+            </p>
+          </div>
+          <div className="bg-[#0E0F12] border border-white/8 rounded-lg p-3.5 space-y-1">
+            <div className="font-semibold text-zinc-200">Step 2 · Add Netlify Env Vars</div>
+            <p className="text-zinc-400 leading-relaxed">
+              In Netlify, add <span className="font-mono text-zinc-300">GEMINI_API_KEY</span>,{' '}
+              <span className="font-mono text-zinc-300">SUPABASE_URL</span>, and{' '}
+              <span className="font-mono text-zinc-300">SUPABASE_SERVICE_ROLE_KEY</span> (plus
+              optional Groq/OpenRouter keys).
+            </p>
+          </div>
+          <div className="bg-[#0E0F12] border border-white/8 rounded-lg p-3.5 space-y-1">
+            <div className="font-semibold text-zinc-200">Step 3 · Auto Daily Wake-Up</div>
+            <p className="text-zinc-400 leading-relaxed">
+              Netlify runs <span className="font-mono text-zinc-300">supabase-keepalive</span>{' '}
+              every day at <span className="font-mono text-zinc-300">08:00 UTC</span> automatically
+              so Supabase&apos;s free plan never pauses.
+            </p>
+          </div>
+        </div>
+
+        {/* Live Learned Data Migration & Backup Controls */}
+        <div className="bg-[#0E0F12] border border-white/8 rounded-lg p-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-zinc-200">
+              Preserve Everything Learned &amp; Saved Here
+            </span>
+            <span className="text-[11px] font-mono text-amber-300">
+              {workspaceCounts.memories} Brain rules · {workspaceCounts.videos} videos ·{' '}
+              {workspaceCounts.tones} tone profiles · {workspaceCounts.scripts} scripts ·{' '}
+              {workspaceCounts.stories} saved stories
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onSyncWorkspaceToSupabase}
+              disabled={isPingingSupabase}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-amber-400 text-[#0E0F12] text-xs font-semibold hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
+            >
+              <Database className="w-3.5 h-3.5" />
+              Push All Learned Data to Supabase
+            </button>
+            <button
+              type="button"
+              onClick={onDownloadSupabaseSql}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#16181D] border border-amber-400/40 text-amber-200 text-xs font-medium hover:bg-amber-400/10 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Download Full Seed SQL (.sql)
+            </button>
+            <button
+              type="button"
+              onClick={onExportWorkspaceJson}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#16181D] border border-white/10 text-zinc-200 text-xs hover:border-white/25 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Export Backup (.json)
+            </button>
+            <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#16181D] border border-white/10 text-zinc-200 text-xs hover:border-white/25 cursor-pointer">
+              <Upload className="w-3.5 h-3.5" />
+              Import Backup (.json)
+              <input
+                type="file"
+                accept="application/json,.json"
+                className="sr-only"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    void onImportWorkspaceJson(file);
+                    e.target.value = '';
+                  }
+                }}
+              />
+            </label>
+          </div>
+        </div>
+
+        {supabaseStatusMsg && (
+          <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-3 py-2 text-xs text-emerald-300">
+            {supabaseStatusMsg}
+          </div>
+        )}
+        {supabaseError && (
+          <div className="bg-red-500/10 border border-red-500/30 rounded-lg px-3 py-2 text-xs text-red-300">
+            {supabaseError}
+          </div>
+        )}
       </section>
 
       {/* Section 3: AI Providers & GitHub .env Blueprint */}

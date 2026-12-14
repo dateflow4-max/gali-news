@@ -101,6 +101,27 @@ function readStorage<T>(key: string, fallback: T): T {
   }
 }
 
+function mergeById<T extends { id: string }>(cloud: T[], local: T[]): T[] {
+  const seen = new Set<string>();
+  const merged: T[] = [];
+  for (const item of [...local, ...cloud]) {
+    if (!item?.id || seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push(item);
+  }
+  return merged;
+}
+
+function makePgDollarLiteral(value: unknown, prefix: string): string {
+  const jsonText = JSON.stringify(value, null, 2);
+  let tag = `$${prefix}$`;
+  let counter = 1;
+  while (jsonText.includes(tag)) {
+    tag = `$${prefix}_${counter++}$`;
+  }
+  return `${tag}${jsonText}${tag}::jsonb`;
+}
+
 export default function App() {
   const [activeSection, setActiveSection] = useState<WorkspaceSection>('studio');
   const [mobileTab, setMobileTab] = useState<'editor' | 'output'>('editor');
@@ -251,6 +272,12 @@ export default function App() {
   const [webhookError, setWebhookError] = useState<string | null>(null);
   const [isPushingWebhook, setIsPushingWebhook] = useState(false);
 
+  // Supabase cloud sync + keep-alive state
+  const [isPingingSupabase, setIsPingingSupabase] = useState(false);
+  const [supabaseStatusMsg, setSupabaseStatusMsg] = useState<string | null>(null);
+  const [supabaseError, setSupabaseError] = useState<string | null>(null);
+  const supabaseHydratedRef = useRef(false);
+
   const refreshTokscriptAccounts = useCallback(async () => {
     try {
       const r = await fetch('/api/tokscript/accounts', { credentials: 'include' });
@@ -290,13 +317,80 @@ export default function App() {
             hasGroq: Boolean(data.hasGroq),
             tokscriptEnvSlots: Number(data.tokscriptEnvSlots || 0),
             hasWebhookSecret: Boolean(data.hasWebhookSecret),
+            hasSupabase: Boolean(data.hasSupabase),
+            hasTranscriptApi: Boolean(data.hasTranscriptApi),
           });
+          if (data.hasSupabase) {
+            fetch('/api/supabase/state')
+              .then((sr) => (sr.ok ? sr.json() : null))
+              .then((cloud) => {
+                const st = cloud?.state;
+                if (st) {
+                  if (Array.isArray(st.savedScripts) && st.savedScripts.length > 0) {
+                    setSavedScripts((prev) => mergeById(st.savedScripts as SavedScript[], prev));
+                  }
+                  if (Array.isArray(st.savedScoutStories) && st.savedScoutStories.length > 0) {
+                    setSavedScoutStories((prev) =>
+                      mergeById(st.savedScoutStories as SavedScoutStory[], prev)
+                    );
+                  }
+                  if (Array.isArray(st.brainMemories) && st.brainMemories.length > 0) {
+                    setBrainMemories((prev) => mergeById(st.brainMemories as BrainMemoryNode[], prev));
+                  }
+                  if (Array.isArray(st.brainJournal) && st.brainJournal.length > 0) {
+                    setBrainJournal((prev) => mergeById(st.brainJournal as BrainJournalEntry[], prev));
+                  }
+                  if (Array.isArray(st.ingestedVideos) && st.ingestedVideos.length > 0) {
+                    setIngestedVideos((prev) => mergeById(st.ingestedVideos as IngestedVideoItem[], prev));
+                  }
+                  if (Array.isArray(st.learnedToneProfiles) && st.learnedToneProfiles.length > 0) {
+                    setLearnedToneProfiles((prev) =>
+                      mergeById(st.learnedToneProfiles as LearnedToneProfile[], prev)
+                    );
+                  }
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                window.setTimeout(() => {
+                  supabaseHydratedRef.current = true;
+                }, 400);
+              });
+          }
         }
       })
       .catch(() => {});
     void refreshTokscriptAccounts();
     void refreshWebhooks();
   }, [refreshTokscriptAccounts, refreshWebhooks]);
+
+  // Debounced cloud sync to Supabase whenever persistent workspace data changes
+  useEffect(() => {
+    if (!providerAvailability.hasSupabase || !supabaseHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      fetch('/api/supabase/state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          savedScripts,
+          savedScoutStories,
+          brainMemories,
+          brainJournal,
+          ingestedVideos,
+          learnedToneProfiles,
+        }),
+      }).catch(() => {});
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [
+    providerAvailability.hasSupabase,
+    savedScripts,
+    savedScoutStories,
+    brainMemories,
+    brainJournal,
+    ingestedVideos,
+    learnedToneProfiles,
+  ]);
 
   useEffect(() => {
     try {
@@ -1572,6 +1666,200 @@ export default function App() {
     setMobileTab('editor');
   };
 
+  const handlePingSupabase = async () => {
+    setSupabaseError(null);
+    setSupabaseStatusMsg(null);
+    setIsPingingSupabase(true);
+    try {
+      const res = await fetch('/api/supabase/ping', { method: 'POST' });
+      const data = await res.json();
+      if (!data.configured) {
+        throw new Error(
+          data.error ||
+            'Add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Secrets / Netlify Environment Variables first.'
+        );
+      }
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Supabase keep-alive ping failed.');
+      }
+      setSupabaseStatusMsg(
+        `Supabase keep-alive ping succeeded at ${new Date(data.pingedAt).toLocaleTimeString()}.`
+      );
+    } catch (err) {
+      setSupabaseError(err instanceof Error ? err.message : 'Supabase keep-alive failed.');
+    } finally {
+      setIsPingingSupabase(false);
+    }
+  };
+
+  const handleSyncWorkspaceToSupabase = async () => {
+    setSupabaseError(null);
+    setSupabaseStatusMsg(null);
+    setIsPingingSupabase(true);
+    try {
+      const res = await fetch('/api/supabase/state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          savedScripts,
+          savedScoutStories,
+          brainMemories,
+          brainJournal,
+          ingestedVideos,
+          learnedToneProfiles,
+        }),
+      });
+      const data = await res.json();
+      if (!data.configured) {
+        throw new Error(
+          'Add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Secrets / Netlify Environment Variables first—or click "Download Full Seed SQL (.sql)" to paste everything straight into Supabase SQL Editor!'
+        );
+      }
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to sync workspace to Supabase.');
+      }
+      setSupabaseStatusMsg(
+        `Synced ${savedScripts.length} scripts, ${savedScoutStories.length} stories, ${brainMemories.length} Brain rules, ${ingestedVideos.length} videos, and ${learnedToneProfiles.length} tone profiles to Supabase!`
+      );
+    } catch (err) {
+      setSupabaseError(err instanceof Error ? err.message : 'Supabase sync failed.');
+    } finally {
+      setIsPingingSupabase(false);
+    }
+  };
+
+  const handleDownloadSupabaseSql = () => {
+    setSupabaseError(null);
+    const sqlContent = `-- Gali News Studio — Complete Supabase Cloud Migration SQL
+-- Includes tables, strict RLS, daily keep-alive seed, and ALL learned Brain data, videos, tones & saved scripts.
+-- Paste into Supabase Dashboard -> SQL Editor -> Run.
+
+create table if not exists public.studio_keepalive (
+  id integer primary key,
+  last_ping_at timestamptz not null default now(),
+  ping_source text not null default 'manual',
+  note text not null default 'Keeps free-tier Supabase project active daily'
+);
+
+insert into public.studio_keepalive (id, ping_source, note)
+values (1, 'full-migration', 'Keep-alive initialized with full workspace migration')
+on conflict (id) do update set
+  last_ping_at = now(),
+  ping_source = 'full-migration';
+
+create table if not exists public.studio_state (
+  id text primary key,
+  saved_scripts jsonb not null default '[]'::jsonb,
+  saved_scout_stories jsonb not null default '[]'::jsonb,
+  brain_memories jsonb not null default '[]'::jsonb,
+  brain_journal jsonb not null default '[]'::jsonb,
+  ingested_videos jsonb not null default '[]'::jsonb,
+  tone_profiles jsonb not null default '[]'::jsonb,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.studio_keepalive enable row level security;
+alter table public.studio_state enable row level security;
+
+insert into public.studio_state (
+  id,
+  saved_scripts,
+  saved_scout_stories,
+  brain_memories,
+  brain_journal,
+  ingested_videos,
+  tone_profiles,
+  updated_at
+)
+values (
+  'default_workspace',
+  ${makePgDollarLiteral(savedScripts, 'gali_scripts')},
+  ${makePgDollarLiteral(savedScoutStories, 'gali_stories')},
+  ${makePgDollarLiteral(brainMemories, 'gali_memories')},
+  ${makePgDollarLiteral(brainJournal, 'gali_journal')},
+  ${makePgDollarLiteral(ingestedVideos, 'gali_videos')},
+  ${makePgDollarLiteral(learnedToneProfiles, 'gali_tones')},
+  now()
+)
+on conflict (id) do update set
+  saved_scripts = excluded.saved_scripts,
+  saved_scout_stories = excluded.saved_scout_stories,
+  brain_memories = excluded.brain_memories,
+  brain_journal = excluded.brain_journal,
+  ingested_videos = excluded.ingested_videos,
+  tone_profiles = excluded.tone_profiles,
+  updated_at = now();
+`;
+
+    const blob = new Blob([sqlContent], { type: 'application/sql;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `gali-studio-supabase-seed-${new Date().toISOString().slice(0, 10)}.sql`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setSupabaseStatusMsg(
+      `Downloaded SQL with ${savedScripts.length} scripts, ${savedScoutStories.length} stories, ${brainMemories.length} Brain instincts, ${ingestedVideos.length} videos & ${learnedToneProfiles.length} tone profiles! Paste & run it in Supabase SQL Editor.`
+    );
+  };
+
+  const handleExportWorkspaceJson = () => {
+    setSupabaseError(null);
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      savedScripts,
+      savedScoutStories,
+      brainMemories,
+      brainJournal,
+      ingestedVideos,
+      learnedToneProfiles,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `gali-studio-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setSupabaseStatusMsg('Downloaded complete JSON backup of all learned data & scripts.');
+  };
+
+  const handleImportWorkspaceJson = async (file: File) => {
+    setSupabaseError(null);
+    setSupabaseStatusMsg(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      if (Array.isArray(parsed.savedScripts)) {
+        setSavedScripts((prev) => mergeById(parsed.savedScripts as SavedScript[], prev));
+      }
+      if (Array.isArray(parsed.savedScoutStories)) {
+        setSavedScoutStories((prev) =>
+          mergeById(parsed.savedScoutStories as SavedScoutStory[], prev)
+        );
+      }
+      if (Array.isArray(parsed.brainMemories)) {
+        setBrainMemories((prev) => mergeById(parsed.brainMemories as BrainMemoryNode[], prev));
+      }
+      if (Array.isArray(parsed.brainJournal)) {
+        setBrainJournal((prev) => mergeById(parsed.brainJournal as BrainJournalEntry[], prev));
+      }
+      if (Array.isArray(parsed.ingestedVideos)) {
+        setIngestedVideos((prev) => mergeById(parsed.ingestedVideos as IngestedVideoItem[], prev));
+      }
+      if (Array.isArray(parsed.learnedToneProfiles)) {
+        setLearnedToneProfiles((prev) =>
+          mergeById(parsed.learnedToneProfiles as LearnedToneProfile[], prev)
+        );
+      }
+      setSupabaseStatusMsg('Imported backup into your workspace (auto-syncs to Supabase when connected).');
+    } catch (err) {
+      setSupabaseError(err instanceof Error ? err.message : 'Invalid backup JSON file.');
+    }
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-[#0E0F12] text-zinc-100 overflow-x-hidden">
       <TopBar
@@ -1865,6 +2153,21 @@ export default function App() {
             onLoadWebhookIntoStudio={handleLoadWebhookIntoStudio}
             webhookStatusMsg={webhookStatusMsg}
             webhookError={webhookError}
+            onPingSupabase={handlePingSupabase}
+            isPingingSupabase={isPingingSupabase}
+            supabaseStatusMsg={supabaseStatusMsg}
+            supabaseError={supabaseError}
+            onSyncWorkspaceToSupabase={handleSyncWorkspaceToSupabase}
+            onDownloadSupabaseSql={handleDownloadSupabaseSql}
+            onExportWorkspaceJson={handleExportWorkspaceJson}
+            onImportWorkspaceJson={handleImportWorkspaceJson}
+            workspaceCounts={{
+              scripts: savedScripts.length,
+              stories: savedScoutStories.length,
+              memories: brainMemories.length,
+              videos: ingestedVideos.length,
+              tones: learnedToneProfiles.length,
+            }}
           />
         )}
       </main>

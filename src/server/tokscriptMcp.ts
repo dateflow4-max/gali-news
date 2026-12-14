@@ -104,7 +104,7 @@ const envSlotRuntime = (globalMcpStore.__tokscriptEnvCooldowns ??= new Map());
 const inboundWebhooks = (globalMcpStore.__galiInboundWebhooks ??= []);
 
 export function getAppUrl(): string {
-  const raw = process.env['APP_URL'] || 'http://localhost:3000';
+  const raw = process.env['APP_URL'] || process.env['URL'] || 'http://localhost:3000';
   return raw.replace(/\/+$/, '');
 }
 
@@ -116,6 +116,18 @@ export function isAllowedRequestOrigin(req: Request): boolean {
   const originHeader = req.headers.origin;
   if (!originHeader) return false;
   if (originHeader === getExpectedOrigin()) return true;
+
+  for (const envKey of ['URL', 'DEPLOY_PRIME_URL'] as const) {
+    const val = process.env[envKey];
+    if (val) {
+      try {
+        if (originHeader === new URL(val).origin) return true;
+      } catch {
+        // ignore invalid env URL
+      }
+    }
+  }
+
   if (process.env.NODE_ENV !== 'production' && originHeader === 'http://localhost:3000') {
     return true;
   }

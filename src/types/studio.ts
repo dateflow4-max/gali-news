@@ -127,6 +127,8 @@ export interface ProviderAvailability {
   hasGroq: boolean;
   tokscriptEnvSlots: number;
   hasWebhookSecret: boolean;
+  hasSupabase?: boolean;
+  hasTranscriptApi?: boolean;
 }
 
 export interface TokscriptAccountSlot {

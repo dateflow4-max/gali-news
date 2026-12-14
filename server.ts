@@ -26,11 +26,23 @@ import {
   removeSessionSlot,
   renderTokscriptCallbackHtml,
 } from './src/server/tokscriptMcp.ts';
+import {
+  isSupabaseConfigured,
+  loadWorkspaceStateFromSupabase,
+  pingSupabaseKeepalive,
+  saveWorkspaceStateToSupabase,
+} from './src/server/supabaseStore.ts';
+import {
+  inspectViaTranscriptApi,
+  isTranscriptApiConfigured,
+  isYouTubeUrl,
+} from './src/server/transcriptApi.ts';
 
 dotenv.config();
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const currentFilename =
+  typeof import.meta.url === 'string' && import.meta.url ? fileURLToPath(import.meta.url) : '';
+const currentDirname = currentFilename ? path.dirname(currentFilename) : process.cwd();
 
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
 const LITE_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
@@ -163,6 +175,17 @@ function isHardQuotaError(err: unknown): boolean {
   );
 }
 
+let openRouterQueueTail: Promise<void> = Promise.resolve();
+
+function runSerializedOpenRouter<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = openRouterQueueTail;
+  let release!: () => void;
+  openRouterQueueTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return prev.then(fn).finally(() => release());
+}
+
 async function callOpenRouterFallback(params: {
   contents: string;
   systemInstruction?: string;
@@ -185,62 +208,88 @@ async function callOpenRouterFallback(params: {
   }
   messages.push({ role: 'user', content: userContent });
 
-  const chosenModel = params.model?.trim() || 'deepseek/deepseek-chat';
-  const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${openRouterKey}`,
-      'Content-Type': 'application/json',
-      'HTTP-Referer': process.env.APP_URL || 'https://ais-dev.run.app',
-      'X-Title': 'Gali News Studio',
-    },
-    body: JSON.stringify({
-      model: chosenModel,
-      messages,
-      ...(params.useSearch ? { plugins: [{ id: 'web', max_results: 6 }] } : {}),
-      ...(params.responseSchema ? { response_format: { type: 'json_object' } } : {}),
-    }),
-  });
+  const requested = params.model?.trim() || 'meta-llama/llama-3.3-70b-instruct:free';
+  const candidateModels = Array.from(
+    new Set([
+      requested,
+      'meta-llama/llama-3.3-70b-instruct:free',
+      'openrouter/free',
+      'deepseek/deepseek-r1:free',
+      'google/gemma-3-27b-it:free',
+    ])
+  );
 
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`OpenRouter error (${res.status}): ${errText}`);
-  }
+  return runSerializedOpenRouter(async () => {
+    let lastStatus = 500;
+    let lastErrText = '';
 
-  const json = (await res.json()) as {
-    choices?: Array<{
-      message?: {
-        content?: string;
-        annotations?: Array<{
-          type?: string;
-          url_citation?: { url?: string; title?: string };
-        }>;
-      };
-    }>;
-  };
-  const choiceMsg = json.choices?.[0]?.message;
-  const text = choiceMsg?.content || '{}';
-  const groundingChunks = (choiceMsg?.annotations || [])
-    .filter((a) => a.type === 'url_citation' && a.url_citation?.url)
-    .map((a) => ({
-      web: {
-        uri: a.url_citation?.url,
-        title: a.url_citation?.title || a.url_citation?.url,
-      },
-    }));
-
-  return {
-    response: {
-      text,
-      candidates: [
-        {
-          content: { parts: [{ text }] },
-          groundingMetadata: groundingChunks.length > 0 ? { groundingChunks } : undefined,
+    for (const modelSlug of candidateModels) {
+      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${openRouterKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': process.env.APP_URL || process.env.URL || 'https://ais-dev.run.app',
+          'X-Title': 'Gali News Studio',
         },
-      ],
-    } as unknown as GenerateContentResponse,
-    searchUsed: Boolean(params.useSearch),
-  };
+        body: JSON.stringify({
+          model: modelSlug,
+          messages,
+          max_tokens: 2200,
+          ...(params.responseSchema && !modelSlug.endsWith(':free') && modelSlug !== 'openrouter/free'
+            ? { response_format: { type: 'json_object' } }
+            : {}),
+        }),
+        signal: AbortSignal.timeout(45000),
+      });
+
+      if (res.ok) {
+        const json = (await res.json()) as {
+          choices?: Array<{
+            message?: {
+              content?: string;
+              annotations?: Array<{
+                type?: string;
+                url_citation?: { url?: string; title?: string };
+              }>;
+            };
+          }>;
+        };
+        const choiceMsg = json.choices?.[0]?.message;
+        const text = choiceMsg?.content || '{}';
+        const groundingChunks = (choiceMsg?.annotations || [])
+          .filter((a) => a.type === 'url_citation' && a.url_citation?.url)
+          .map((a) => ({
+            web: {
+              uri: a.url_citation?.url,
+              title: a.url_citation?.title || a.url_citation?.url,
+            },
+          }));
+
+        return {
+          response: {
+            text,
+            candidates: [
+              {
+                content: { parts: [{ text }] },
+                groundingMetadata: groundingChunks.length > 0 ? { groundingChunks } : undefined,
+              },
+            ],
+          } as unknown as GenerateContentResponse,
+          searchUsed: false,
+        };
+      }
+
+      lastStatus = res.status;
+      lastErrText = await res.text();
+      if (lastStatus === 402 || lastStatus === 404 || lastStatus === 429 || lastStatus === 503) {
+        continue;
+      }
+      throw new Error(`OpenRouter error (${lastStatus}): ${lastErrText.slice(0, 350)}`);
+    }
+
+    throw new Error(`OpenRouter error (${lastStatus}): ${lastErrText.slice(0, 350)}`);
+  });
 }
 
 function isOpenRouterChoice(aiProvider?: string): boolean {
@@ -251,7 +300,7 @@ function resolveOpenRouterSlug(aiProvider?: string, customModel?: string): strin
   if (aiProvider === 'openrouter-custom' && customModel?.trim()) {
     return customModel.trim();
   }
-  return 'deepseek/deepseek-chat';
+  return 'meta-llama/llama-3.3-70b-instruct:free';
 }
 
 function resolveGeminiModel(aiProvider?: string, defaultModel: string = PRIMARY_MODEL): string {
@@ -559,6 +608,8 @@ async function generateWithRetry(
   }
 ): Promise<{ response: GenerateContentResponse; searchUsed: boolean }> {
   const startModel = params.model || PRIMARY_MODEL;
+  const secondaryGeminiModel =
+    startModel === LITE_FALLBACK_MODEL ? PRIMARY_MODEL : LITE_FALLBACK_MODEL;
   const attempts: Array<{
     model: string;
     delayMs: number;
@@ -572,8 +623,8 @@ async function generateWithRetry(
       useUrlContext: Boolean(params.useUrlContext),
     },
     {
-      model: LITE_FALLBACK_MODEL,
-      delayMs: 1600,
+      model: secondaryGeminiModel,
+      delayMs: 900,
       useSearch: Boolean(params.useSearch),
       useUrlContext: Boolean(params.useUrlContext),
     },
@@ -582,22 +633,16 @@ async function generateWithRetry(
   if (params.useSearch && params.allowSearchFallback) {
     attempts.push({
       model: LITE_FALLBACK_MODEL,
-      delayMs: 1200,
+      delayMs: 800,
       useSearch: false,
       useUrlContext: false,
-    });
-  } else if (startModel !== LITE_FALLBACK_MODEL) {
-    attempts.push({
-      model: startModel,
-      delayMs: 2200,
-      useSearch: Boolean(params.useSearch),
-      useUrlContext: Boolean(params.useUrlContext),
     });
   }
 
   let lastError: unknown;
 
-  for (const attempt of attempts) {
+  for (let i = 0; i < attempts.length; i += 1) {
+    const attempt = attempts[i];
     if (attempt.delayMs > 0) {
       await sleep(attempt.delayMs);
     }
@@ -638,8 +683,11 @@ async function generateWithRetry(
       return { response, searchUsed: attempt.useSearch };
     } catch (err) {
       lastError = err;
-      if (isHardQuotaError(err) || !isRateLimitError(err)) {
-        // If hard quota or non-rate-limit error, try OpenRouter fallback if available before throwing
+      if (!isRateLimitError(err)) {
+        break;
+      }
+      // On rate/quota errors, still try the secondary Gemini model before leaving loop
+      if (isHardQuotaError(err) && i >= 1) {
         break;
       }
     }
@@ -652,10 +700,36 @@ async function generateWithRetry(
         contents: params.contents,
         systemInstruction: params.systemInstruction,
         responseSchema: params.responseSchema,
-        useSearch: Boolean(params.useSearch),
+        model: 'meta-llama/llama-3.3-70b-instruct:free',
+        useSearch: false,
       });
     } catch (openRouterErr) {
       console.error('OpenRouter fallback failed:', openRouterErr);
+    }
+  }
+
+  if (process.env.GROQ_API_KEY && params.responseSchema) {
+    try {
+      console.log('Falling back to Groq Llama 3.3 70B...');
+      const groqJson = await callDirectOpenAiCompatible<Record<string, unknown>>({
+        endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+        apiKey: process.env.GROQ_API_KEY,
+        providerName: 'Groq',
+        model: 'llama-3.3-70b-versatile',
+        prompt: params.contents,
+        systemInstruction: params.systemInstruction,
+        schema: params.responseSchema,
+      });
+      const text = JSON.stringify(groqJson);
+      return {
+        response: {
+          text,
+          candidates: [{ content: { parts: [{ text }] } }],
+        } as unknown as GenerateContentResponse,
+        searchUsed: false,
+      };
+    } catch (groqErr) {
+      console.error('Groq fallback failed:', groqErr);
     }
   }
 
@@ -825,6 +899,17 @@ function formatErrorMessage(err: unknown): { status: number; message: string } {
     };
   }
   if (
+    combined.includes('402') ||
+    combined.includes('in_flight_budget_exhausted') ||
+    combined.includes('exceed your available credits')
+  ) {
+    return {
+      status: 402,
+      message:
+        'OpenRouter free/in-flight credit limit reached right now. Wait ~1-2 minutes for in-flight requests to settle, pick a ":free" model slug (like meta-llama/llama-3.3-70b-instruct:free), or switch back to Gemini / Groq.',
+    };
+  }
+  if (
     combined.includes('429') ||
     combined.includes('resource_exhausted') ||
     combined.includes('exceeded your current quota') ||
@@ -833,7 +918,7 @@ function formatErrorMessage(err: unknown): { status: number; message: string } {
     return {
       status: 429,
       message:
-        'Gemini API quota or rate limit reached right now. Wait 20-30 seconds and retry, or attach a billing-enabled API key in Settings > Secrets.',
+        'Gemini API quota or rate limit reached right now. Wait 20-30 seconds and retry, or switch your Model Selector to Groq / OpenRouter :free.',
     };
   }
   return { status: 500, message };
@@ -1155,9 +1240,16 @@ Return ONLY valid JSON:
   };
 }
 
-const app = express();
+export const app = express();
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '2mb' }));
+app.use((req, _res, next) => {
+  if (req.url.startsWith('/.netlify/functions/api')) {
+    const rest = req.url.slice('/.netlify/functions/api'.length) || '/';
+    req.url = rest.startsWith('/api') ? rest : `/api${rest.startsWith('/') ? rest : `/${rest}`}`;
+  }
+  next();
+});
+app.use(express.json({ limit: '4mb' }));
 
 // 0. Live Google Search Fact-Check & Freshness Audit
 app.post('/api/verify-story', async (req: Request, res: Response) => {
@@ -2243,6 +2335,8 @@ function buildProviderAvailabilityPayload() {
     hasGroq: Boolean(process.env.GROQ_API_KEY),
     tokscriptEnvSlots: getEnvTokscriptSlotCount(),
     hasWebhookSecret: Boolean(process.env.WEBHOOK_SECRET),
+    hasSupabase: isSupabaseConfigured(),
+    hasTranscriptApi: isTranscriptApiConfigured(),
   };
 }
 
@@ -2253,6 +2347,55 @@ app.get('/api/brain/providers', (_req: Request, res: Response) => {
 
 app.get('/api/integrations/status', (_req: Request, res: Response) => {
   res.json(buildProviderAvailabilityPayload());
+});
+
+// Supabase persistence & keep-alive endpoints
+app.get('/api/supabase/health', async (_req: Request, res: Response) => {
+  const result = await pingSupabaseKeepalive('health-check');
+  res.status(result.configured && !result.ok ? 500 : 200).json(result);
+});
+
+app.post('/api/supabase/ping', async (req: Request, res: Response) => {
+  if (!isAllowedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin.' });
+    return;
+  }
+  const result = await pingSupabaseKeepalive('manual-ui-ping');
+  res.status(result.configured && !result.ok ? 500 : 200).json(result);
+});
+
+app.get('/api/supabase/state', async (_req: Request, res: Response) => {
+  const result = await loadWorkspaceStateFromSupabase();
+  if (result.error) {
+    res.status(500).json({ configured: result.configured, error: result.error });
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/supabase/state', async (req: Request, res: Response) => {
+  if (!isAllowedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin.' });
+    return;
+  }
+  const body = req.body as Record<string, unknown> | undefined;
+  if (!body || typeof body !== 'object') {
+    res.status(400).json({ error: 'Invalid workspace payload.' });
+    return;
+  }
+  const result = await saveWorkspaceStateToSupabase({
+    savedScripts: Array.isArray(body.savedScripts) ? body.savedScripts : [],
+    savedScoutStories: Array.isArray(body.savedScoutStories) ? body.savedScoutStories : [],
+    brainMemories: Array.isArray(body.brainMemories) ? body.brainMemories : [],
+    brainJournal: Array.isArray(body.brainJournal) ? body.brainJournal : [],
+    ingestedVideos: Array.isArray(body.ingestedVideos) ? body.ingestedVideos : [],
+    learnedToneProfiles: Array.isArray(body.learnedToneProfiles) ? body.learnedToneProfiles : [],
+  });
+  if (result.error) {
+    res.status(500).json({ configured: result.configured, ok: false, error: result.error });
+    return;
+  }
+  res.json(result);
 });
 
 // TokScript MCP OAuth Multi-Account Pool & Engagement Extraction
@@ -2361,11 +2504,29 @@ app.post('/api/tokscript/inspect', async (req: Request, res: Response) => {
       return;
     }
 
+    const trimmedInput = queryOrUrls.trim();
+    const extractedUrls = trimmedInput.match(/https?:\/\/[^\s]+/gi) || [];
+    const hasYtUrls = extractedUrls.some(isYouTubeUrl);
     const slots = listPublicSlots(sessionId);
+
+    // Prefer TranscriptAPI directly when YouTube links / YouTube tab are queried (or when no TokScript slots are set)
+    if (
+      isTranscriptApiConfigured() &&
+      (platformHint === 'youtube' || hasYtUrls || slots.length === 0)
+    ) {
+      const ytRes = await inspectViaTranscriptApi(trimmedInput);
+      res.json({
+        viaTokscriptMcp: true,
+        ...ytRes,
+        accounts: slots,
+      });
+      return;
+    }
+
     if (slots.length > 0) {
       const mcpRes = await inspectViaTokscriptMcp({
         sessionId,
-        queryOrUrls: queryOrUrls.trim(),
+        queryOrUrls: trimmedInput,
         platformHint: platformHint || 'auto',
       });
       res.json({
@@ -2584,24 +2745,41 @@ app.post('/api/brain/ingest', async (req: Request, res: Response) => {
       urlMatches.slice(0, 10).map((u) => fetchPublicOembedMetadata(u))
     );
 
-    // If TokScript MCP accounts are connected, pull real transcripts & engagement metrics (auto-rotating across pool)
+    // If TokScript MCP or YouTube TranscriptAPI is configured, pull real transcripts & metrics
     let tokscriptDataSummary = '';
-    if (inputMode !== 'transcripts' && listPublicSlots(sessionId).length > 0) {
-      try {
-        const mcpInspect = await inspectViaTokscriptMcp({
-          sessionId,
-          queryOrUrls: queryOrInput.trim(),
-          platformHint: 'auto',
-        });
-        if (mcpInspect.items.length > 0) {
-          tokscriptDataSummary = `\nTOKSCRIPT MCP LIVE ENGAGEMENT & TRANSCRIPTS (pulled via ${mcpInspect.slotLabel}):\n${JSON.stringify(
-            mcpInspect.items.slice(0, 8),
-            null,
-            2
-          )}\n`;
+    if (inputMode !== 'transcripts') {
+      if (isTranscriptApiConfigured() && (urlMatches.some(isYouTubeUrl) || urlMatches.length === 0)) {
+        try {
+          const ytInspect = await inspectViaTranscriptApi(queryOrInput.trim());
+          if (ytInspect.items.length > 0) {
+            tokscriptDataSummary += `\nYOUTUBE TRANSCRIPTAPI LIVE TRANSCRIPTS & VIEWS:\n${JSON.stringify(
+              ytInspect.items.slice(0, 6),
+              null,
+              2
+            )}\n`;
+          }
+        } catch {
+          // Non-fatal fallback
         }
-      } catch {
-        // Non-fatal: continue with oEmbed + web search if all TokScript slots are temporarily exhausted
+      }
+
+      if (listPublicSlots(sessionId).length > 0) {
+        try {
+          const mcpInspect = await inspectViaTokscriptMcp({
+            sessionId,
+            queryOrUrls: queryOrInput.trim(),
+            platformHint: 'auto',
+          });
+          if (mcpInspect.items.length > 0) {
+            tokscriptDataSummary += `\nTOKSCRIPT MCP LIVE ENGAGEMENT & TRANSCRIPTS (pulled via ${mcpInspect.slotLabel}):\n${JSON.stringify(
+              mcpInspect.items.slice(0, 8),
+              null,
+              2
+            )}\n`;
+          }
+        } catch {
+          // Non-fatal: continue with oEmbed + web search if all TokScript slots are temporarily exhausted
+        }
       }
     }
 
@@ -3348,7 +3526,7 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = path.resolve(currentDirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req: Request, res: Response) => {
       const indexFile = path.join(distDir, 'index.html');
@@ -3365,4 +3543,6 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!process.env.NETLIFY && !process.env.AWS_LAMBDA_FUNCTION_NAME) {
+  startServer();
+}
