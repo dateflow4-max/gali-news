@@ -5,6 +5,7 @@ interface TopBarProps {
   onSelectSection: (section: WorkspaceSection) => void;
   savedCount: number;
   brainCount: number;
+  mcpCount: number;
   onOpenSaved: () => void;
   onNewStory: () => void;
 }
@@ -14,6 +15,7 @@ export function TopBar({
   onSelectSection,
   savedCount,
   brainCount,
+  mcpCount,
   onOpenSaved,
   onNewStory,
 }: TopBarProps) {
@@ -64,6 +66,20 @@ export function TopBar({
           </button>
           <button
             type="button"
+            onClick={() => onSelectSection('integrations')}
+            className={`whitespace-nowrap shrink-0 py-1.5 border-b transition-colors cursor-pointer ${
+              activeSection === 'integrations'
+                ? 'text-zinc-100 border-amber-400'
+                : 'text-zinc-400 border-transparent hover:text-zinc-200'
+            }`}
+          >
+            Connections &amp; MCP{' '}
+            {mcpCount > 0 && (
+              <span className="font-mono text-amber-400 ml-0.5">{mcpCount}</span>
+            )}
+          </button>
+          <button
+            type="button"
             onClick={onOpenSaved}
             className="whitespace-nowrap shrink-0 py-1.5 border-b border-transparent text-zinc-400 hover:text-zinc-200 transition-colors cursor-pointer"
           >
@@ -110,6 +126,15 @@ export function TopBar({
           }`}
         >
           Creator Brain ({brainCount})
+        </button>
+        <button
+          type="button"
+          onClick={() => onSelectSection('integrations')}
+          className={`whitespace-nowrap shrink-0 py-2.5 min-h-[44px] ${
+            activeSection === 'integrations' ? 'text-amber-400 font-semibold' : 'text-zinc-400'
+          }`}
+        >
+          MCP &amp; Keys{mcpCount > 0 ? ` (${mcpCount})` : ''}
         </button>
         <button
           type="button"

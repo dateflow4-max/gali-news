@@ -1,13 +1,16 @@
 import { Loader2, Mic, MicOff, ShieldCheck, Sparkles, Zap } from 'lucide-react';
 import { SCRIPT_MODES, SCRIPT_VIBES, STARTER_STORIES } from '../data/studioConfig';
 import type {
+  AiModelChoice,
   AudienceTarget,
   FormatStyle,
+  ProviderAvailability,
   ScriptModeId,
   ScriptVibeId,
   VerificationReport,
   WorkflowMode,
 } from '../types/studio';
+import { ModelSelector } from './ModelSelector';
 import { VerificationBanner } from './VerificationBanner';
 
 interface ConfiguratorColumnProps {
@@ -36,6 +39,11 @@ interface ConfiguratorColumnProps {
   isVoiceActive: boolean;
   isVoiceSupported: boolean;
   onToggleStoryVoice: () => void;
+  studioAiProvider: AiModelChoice;
+  onChangeStudioAiProvider: (provider: AiModelChoice) => void;
+  studioCustomModel: string;
+  onChangeStudioCustomModel: (model: string) => void;
+  providerAvailability: ProviderAvailability;
 }
 
 export function ConfiguratorColumn({
@@ -64,6 +72,11 @@ export function ConfiguratorColumn({
   isVoiceActive,
   isVoiceSupported,
   onToggleStoryVoice,
+  studioAiProvider,
+  onChangeStudioAiProvider,
+  studioCustomModel,
+  onChangeStudioCustomModel,
+  providerAvailability,
 }: ConfiguratorColumnProps) {
   const targetWords = Math.round(durationSeconds * 2.5);
 
@@ -108,6 +121,20 @@ export function ConfiguratorColumn({
             Quick Generate
           </button>
         </div>
+      </div>
+
+      {/* Studio Writing & Research AI Engine */}
+      <div className="pt-4 border-t border-white/8">
+        <ModelSelector
+          label="Story Writing & Research AI Model"
+          helperText="Research · Hooks · Script · Edits"
+          provider={studioAiProvider}
+          onChangeProvider={onChangeStudioAiProvider}
+          customModel={studioCustomModel}
+          onChangeCustomModel={onChangeStudioCustomModel}
+          providerAvailability={providerAvailability}
+          compact
+        />
       </div>
 
       {/* Story Input */}

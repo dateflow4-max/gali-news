@@ -12,7 +12,14 @@ import {
   Trash2,
 } from 'lucide-react';
 import { SCOUT_CATEGORY_PRESETS } from '../data/studioConfig';
-import type { SavedScoutStory, ScoutBatchMeta, ScoutStory } from '../types/studio';
+import type {
+  AiModelChoice,
+  ProviderAvailability,
+  SavedScoutStory,
+  ScoutBatchMeta,
+  ScoutStory,
+} from '../types/studio';
+import { ModelSelector } from './ModelSelector';
 
 interface StoryScoutViewProps {
   stories: ScoutStory[];
@@ -33,6 +40,11 @@ interface StoryScoutViewProps {
   onSaveScoutStory: (story: ScoutStory) => void;
   onDeleteSavedScoutStory: (id: string) => void;
   onVerifyScoutStory: (story: ScoutStory) => Promise<void>;
+  scoutAiProvider: AiModelChoice;
+  onChangeScoutAiProvider: (provider: AiModelChoice) => void;
+  scoutCustomModel: string;
+  onChangeScoutCustomModel: (model: string) => void;
+  providerAvailability: ProviderAvailability;
 }
 
 export function StoryScoutView({
@@ -47,6 +59,11 @@ export function StoryScoutView({
   onSaveScoutStory,
   onDeleteSavedScoutStory,
   onVerifyScoutStory,
+  scoutAiProvider,
+  onChangeScoutAiProvider,
+  scoutCustomModel,
+  onChangeScoutCustomModel,
+  providerAvailability,
 }: StoryScoutViewProps) {
   const [localRegion, setLocalRegion] = useState('Uganda');
   const [localCount, setLocalCount] = useState(5);
@@ -120,6 +137,19 @@ export function StoryScoutView({
             <Search className="w-3.5 h-3.5" />
             {isLoading ? 'Scouting Stories...' : 'Scout Stories Now'}
           </button>
+        </div>
+
+        {/* Story Sorting & Scouting AI Engine */}
+        <div className="pt-4 border-t border-white/8">
+          <ModelSelector
+            label="Story Sorting & Scouting AI Model"
+            helperText="Sorts RSS pool & runs verification"
+            provider={scoutAiProvider}
+            onChangeProvider={onChangeScoutAiProvider}
+            customModel={scoutCustomModel}
+            onChangeCustomModel={onChangeScoutCustomModel}
+            providerAvailability={providerAvailability}
+          />
         </div>
 
         {/* 8 Creator Story Beats (News + Non-News Viral Stories) */}
@@ -303,13 +333,15 @@ export function StoryScoutView({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
               <ShieldCheck className="w-4 h-4 shrink-0" />
-              {scoutMeta.searchUsed
-                ? `2-Stage Google Search Fact-Check & Freshness Gate (${scoutMeta.verifiedAt})`
-                : `Fact-Check Audit (${scoutMeta.verifiedAt})`}
+              {scoutMeta.rssPoolCount
+                ? `Pulled ${scoutMeta.rssPoolCount} live credible RSS articles (0 credits) + Fact-Check Gate`
+                : scoutMeta.searchUsed
+                  ? `Google Search Fact-Check & Freshness Gate (${scoutMeta.verifiedAt})`
+                  : `Fact-Check Audit (${scoutMeta.verifiedAt})`}
             </span>
             <span className="font-mono text-[11px] text-zinc-400">
               {scoutMeta.rejectedCount > 0
-                ? `Blocked ${scoutMeta.rejectedCount} unverified/old candidate(s)`
+                ? `Blocked ${scoutMeta.rejectedCount} unverified/old item(s)`
                 : 'All returned stories passed verification'}
             </span>
           </div>

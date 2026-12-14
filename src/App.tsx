@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ConfiguratorColumn } from './components/ConfiguratorColumn';
 import { CreatorBrainView } from './components/CreatorBrainView';
 import { GuidedWorkflow } from './components/GuidedWorkflow';
+import { IntegrationsView } from './components/IntegrationsView';
 import { OutputDeck } from './components/OutputDeck';
 import { SavedScriptsDrawer } from './components/SavedScriptsDrawer';
 import { StoryScoutView } from './components/StoryScoutView';
@@ -16,6 +17,7 @@ import { SCRIPT_MODES } from './data/studioConfig';
 import { useToneCoach } from './hooks/useToneCoach';
 import { useVoiceInput } from './hooks/useVoiceInput';
 import type {
+  AiModelChoice,
   AudienceTarget,
   BrainAiProvider,
   BrainIngestJob,
@@ -26,9 +28,11 @@ import type {
   EditMessage,
   FormatStyle,
   HookOption,
+  InboundWebhookItem,
   IngestedVideoItem,
   LearnedToneProfile,
   ProductionDeck,
+  ProviderAvailability,
   ResearchBriefing,
   SavedScript,
   SavedScoutStory,
@@ -36,6 +40,9 @@ import type {
   ScoutStory,
   ScriptModeId,
   ScriptVibeId,
+  TokscriptAccountSlot,
+  TokscriptInspectItem,
+  TokscriptMcpTool,
   VerificationReport,
   WorkflowMode,
   WorkspaceSection,
@@ -73,9 +80,14 @@ const STORAGE_KEYS = {
   BRAIN_AUTO_LEARN: 'gali_brain_auto_learn_v1',
   BRAIN_AI_PROVIDER: 'gali_brain_ai_provider_v1',
   BRAIN_CUSTOM_MODEL: 'gali_brain_custom_model_v1',
+  STUDIO_AI_PROVIDER: 'gali_studio_ai_provider_v1',
+  STUDIO_CUSTOM_MODEL: 'gali_studio_custom_model_v1',
+  SCOUT_AI_PROVIDER: 'gali_scout_ai_provider_v1',
+  SCOUT_CUSTOM_MODEL: 'gali_scout_custom_model_v1',
   BRAIN_LAST_CYCLE: 'gali_brain_last_cycle_v1',
   BRAIN_LAST_ATTEMPT: 'gali_brain_last_attempt_v1',
   TONE_PROFILES: 'gali_tone_profiles_v1',
+  OUTBOUND_WEBHOOK_URL: 'gali_outbound_webhook_url_v1',
 };
 
 const AUTO_LEARN_COOLDOWN_MS = 30 * 60 * 1000; // 30 mins max frequency to protect API quota
@@ -197,24 +209,125 @@ export default function App() {
   const [brainCustomModel, setBrainCustomModel] = useState<string>(() =>
     readStorage<string>(STORAGE_KEYS.BRAIN_CUSTOM_MODEL, 'meta-llama/llama-3.3-70b-instruct:free')
   );
-  const [providerAvailability, setProviderAvailability] = useState({
+  const [studioAiProvider, setStudioAiProvider] = useState<AiModelChoice>(() =>
+    readStorage<AiModelChoice>(STORAGE_KEYS.STUDIO_AI_PROVIDER, 'gemini-primary')
+  );
+  const [studioCustomModel, setStudioCustomModel] = useState<string>(() =>
+    readStorage<string>(STORAGE_KEYS.STUDIO_CUSTOM_MODEL, 'meta-llama/llama-3.3-70b-instruct:free')
+  );
+  const [scoutAiProvider, setScoutAiProvider] = useState<AiModelChoice>(() =>
+    readStorage<AiModelChoice>(STORAGE_KEYS.SCOUT_AI_PROVIDER, 'gemini-lite')
+  );
+  const [scoutCustomModel, setScoutCustomModel] = useState<string>(() =>
+    readStorage<string>(STORAGE_KEYS.SCOUT_CUSTOM_MODEL, 'meta-llama/llama-3.3-70b-instruct:free')
+  );
+  const [providerAvailability, setProviderAvailability] = useState<ProviderAvailability>({
     hasGemini: true,
     hasOpenRouter: false,
+    hasOpenAI: false,
+    hasAnthropic: false,
+    hasGroq: false,
+    tokscriptEnvSlots: 0,
+    hasWebhookSecret: false,
   });
 
+  // TokScript MCP Pool & Engagement Inspector state
+  const [tokscriptAccounts, setTokscriptAccounts] = useState<TokscriptAccountSlot[]>([]);
+  const [tokscriptTools, setTokscriptTools] = useState<TokscriptMcpTool[]>([]);
+  const [tokscriptItems, setTokscriptItems] = useState<TokscriptInspectItem[]>([]);
+  const [tokscriptMetaNote, setTokscriptMetaNote] = useState<string | null>(null);
+  const [isConnectingTokscript, setIsConnectingTokscript] = useState(false);
+  const [isLoadingTokscriptTools, setIsLoadingTokscriptTools] = useState(false);
+  const [isInspectingTokscript, setIsInspectingTokscript] = useState(false);
+  const [tokscriptError, setTokscriptError] = useState<string | null>(null);
+  const tokscriptPopupRef = useRef<Window | null>(null);
+
+  // Webhooks state
+  const [inboundWebhooks, setInboundWebhooks] = useState<InboundWebhookItem[]>([]);
+  const [outboundWebhookUrl, setOutboundWebhookUrl] = useState<string>(() =>
+    readStorage<string>(STORAGE_KEYS.OUTBOUND_WEBHOOK_URL, '')
+  );
+  const [webhookStatusMsg, setWebhookStatusMsg] = useState<string | null>(null);
+  const [webhookError, setWebhookError] = useState<string | null>(null);
+  const [isPushingWebhook, setIsPushingWebhook] = useState(false);
+
+  const refreshTokscriptAccounts = useCallback(async () => {
+    try {
+      const r = await fetch('/api/tokscript/accounts', { credentials: 'include' });
+      if (!r.ok) return;
+      const data = await r.json();
+      if (Array.isArray(data.accounts)) {
+        setTokscriptAccounts(data.accounts as TokscriptAccountSlot[]);
+      }
+    } catch {
+      // ignore initial fetch error
+    }
+  }, []);
+
+  const refreshWebhooks = useCallback(async () => {
+    try {
+      const r = await fetch('/api/webhooks/inbound');
+      if (!r.ok) return;
+      const data = await r.json();
+      if (Array.isArray(data.items)) {
+        setInboundWebhooks(data.items as InboundWebhookItem[]);
+      }
+    } catch {
+      // ignore initial fetch error
+    }
+  }, []);
+
   useEffect(() => {
-    fetch('/api/brain/providers')
+    fetch('/api/integrations/status')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data) {
           setProviderAvailability({
             hasGemini: Boolean(data.hasGemini),
             hasOpenRouter: Boolean(data.hasOpenRouter),
+            hasOpenAI: Boolean(data.hasOpenAI),
+            hasAnthropic: Boolean(data.hasAnthropic),
+            hasGroq: Boolean(data.hasGroq),
+            tokscriptEnvSlots: Number(data.tokscriptEnvSlots || 0),
+            hasWebhookSecret: Boolean(data.hasWebhookSecret),
           });
         }
       })
       .catch(() => {});
-  }, []);
+    void refreshTokscriptAccounts();
+    void refreshWebhooks();
+  }, [refreshTokscriptAccounts, refreshWebhooks]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        STORAGE_KEYS.OUTBOUND_WEBHOOK_URL,
+        JSON.stringify(outboundWebhookUrl)
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }, [outboundWebhookUrl]);
+
+  useEffect(() => {
+    const handleOAuthMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (tokscriptPopupRef.current && event.source !== tokscriptPopupRef.current) return;
+      const payload = event.data as { type?: string; error?: string } | null;
+      if (!payload) return;
+
+      if (payload.type === 'TOKSCRIPT_OAUTH_SUCCESS') {
+        setIsConnectingTokscript(false);
+        setTokscriptError(null);
+        void refreshTokscriptAccounts();
+      } else if (payload.type === 'TOKSCRIPT_OAUTH_ERROR') {
+        setIsConnectingTokscript(false);
+        setTokscriptError(payload.error || 'TokScript browser login did not complete.');
+      }
+    };
+    window.addEventListener('message', handleOAuthMessage);
+    return () => window.removeEventListener('message', handleOAuthMessage);
+  }, [refreshTokscriptAccounts]);
 
   useEffect(() => {
     try {
@@ -231,6 +344,38 @@ export default function App() {
       // Ignore storage errors
     }
   }, [brainCustomModel]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.STUDIO_AI_PROVIDER, JSON.stringify(studioAiProvider));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [studioAiProvider]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.STUDIO_CUSTOM_MODEL, JSON.stringify(studioCustomModel));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [studioCustomModel]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.SCOUT_AI_PROVIDER, JSON.stringify(scoutAiProvider));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [scoutAiProvider]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEYS.SCOUT_CUSTOM_MODEL, JSON.stringify(scoutCustomModel));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [scoutCustomModel]);
 
   const getModesLabel = (ids: ScriptModeId[]) =>
     ids
@@ -809,7 +954,12 @@ export default function App() {
       const res = await fetch('/api/verify-story', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ storyInput, allowNonNews }),
+        body: JSON.stringify({
+          storyInput,
+          allowNonNews,
+          aiProvider: studioAiProvider,
+          customModel: studioCustomModel,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Fact-check request failed.');
@@ -856,6 +1006,9 @@ export default function App() {
             storyInput,
             mode: getModesLabel(selectedMode),
             audience,
+            existingVerification: quickVerification,
+            aiProvider: studioAiProvider,
+            customModel: studioCustomModel,
           }),
         });
         const data = await res.json();
@@ -886,7 +1039,10 @@ export default function App() {
           autoDuration: durationMode === 'auto',
           audience,
           formatStyle,
+          existingVerification: quickVerification,
           brainMemories: getActiveBrainPayload(),
+          aiProvider: studioAiProvider,
+          customModel: studioCustomModel,
         }),
       });
       const data = await res.json();
@@ -919,6 +1075,8 @@ export default function App() {
           mode: getModesLabel(selectedMode),
           vibe: selectedVibe,
           brainMemories: getActiveBrainPayload(),
+          aiProvider: studioAiProvider,
+          customModel: studioCustomModel,
         }),
       });
       const data = await res.json();
@@ -961,6 +1119,8 @@ export default function App() {
           briefing,
           answers: formatInterviewAnswers(),
           brainMemories: getActiveBrainPayload(),
+          aiProvider: studioAiProvider,
+          customModel: studioCustomModel,
         }),
       });
       const data = await res.json();
@@ -998,6 +1158,8 @@ export default function App() {
           currentDeck: deck,
           editInstruction: instruction,
           formatStyle,
+          aiProvider: studioAiProvider,
+          customModel: studioCustomModel,
         }),
       });
       const data = await res.json();
@@ -1112,7 +1274,11 @@ export default function App() {
       const res = await fetch('/api/scout-stories', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(params),
+        body: JSON.stringify({
+          ...params,
+          aiProvider: scoutAiProvider,
+          customModel: scoutCustomModel,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Story scouting failed.');
@@ -1138,6 +1304,8 @@ export default function App() {
         body: JSON.stringify({
           storyInput: `${story.headline}\n${story.summary}\nReported source: ${story.verificationSource}`,
           allowNonNews,
+          aiProvider: scoutAiProvider,
+          customModel: scoutCustomModel,
         }),
       });
       const data = (await res.json()) as VerificationReport & { error?: string };
@@ -1173,6 +1341,229 @@ export default function App() {
   const handleLoadScoutStory = (story: ScoutStory) => {
     const combined = `${story.headline}\n\n${story.summary}\nAngle: ${story.strongestAngle}\nSource: ${story.verificationSource} (${story.url})`;
     setStoryInput(combined);
+    setQuickVerification(
+      story.verificationStatus === 'verified'
+        ? {
+            verdict: 'verified',
+            confidenceLabel: `Verified via ${story.verificationSource}`,
+            publishedDate: story.publishedDate || 'Recent',
+            isRecentNews: story.freshnessTag !== 'Evergreen (Non-News)',
+            summary: story.factCheckNote || `Verified from ${story.verificationSource}.`,
+            checkedAt: new Date().toLocaleDateString('en-US', {
+              month: 'short',
+              day: 'numeric',
+              year: 'numeric',
+            }),
+            searchUsed: true,
+            sources: story.url
+              ? [{ title: story.verificationSource || 'Source', url: story.url }]
+              : [],
+          }
+        : null
+    );
+    setBriefing(null);
+    setHooks([]);
+    setDeck(null);
+    setActiveSection('studio');
+    setMobileTab('editor');
+  };
+
+  const handleConnectTokscriptOAuth = async (label: string) => {
+    setTokscriptError(null);
+    setIsConnectingTokscript(true);
+    try {
+      const qs = label.trim() ? `?label=${encodeURIComponent(label.trim())}` : '';
+      const res = await fetch(`/api/tokscript/oauth/url${qs}`, { credentials: 'include' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not start TokScript OAuth.');
+
+      const popup = window.open(data.url, 'tokscript_oauth', 'width=600,height=720');
+      if (!popup) {
+        setIsConnectingTokscript(false);
+        setTokscriptError('Popup was blocked by the browser. Please allow popups and try again.');
+        return;
+      }
+      tokscriptPopupRef.current = popup;
+      const timer = window.setInterval(() => {
+        if (popup.closed) {
+          window.clearInterval(timer);
+          setIsConnectingTokscript(false);
+          void refreshTokscriptAccounts();
+        }
+      }, 600);
+    } catch (err) {
+      setIsConnectingTokscript(false);
+      setTokscriptError(err instanceof Error ? err.message : 'TokScript connection failed.');
+    }
+  };
+
+  const handleDisconnectTokscriptSlot = async (slotId: string) => {
+    setTokscriptError(null);
+    try {
+      const res = await fetch(`/api/tokscript/accounts/${encodeURIComponent(slotId)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not remove TokScript slot.');
+      setTokscriptAccounts(data.accounts || []);
+    } catch (err) {
+      setTokscriptError(err instanceof Error ? err.message : 'Could not remove slot.');
+    }
+  };
+
+  const handleDiscoverTokscriptTools = async () => {
+    setTokscriptError(null);
+    setIsLoadingTokscriptTools(true);
+    try {
+      const res = await fetch('/api/tokscript/tools', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not fetch TokScript MCP tools.');
+      setTokscriptTools(data.tools || []);
+      if (data.accounts) setTokscriptAccounts(data.accounts);
+      setTokscriptMetaNote(`Discovered ${data.tools?.length || 0} tools via ${data.slotLabel}`);
+    } catch (err) {
+      setTokscriptError(err instanceof Error ? err.message : 'Failed to list MCP tools.');
+    } finally {
+      setIsLoadingTokscriptTools(false);
+    }
+  };
+
+  const handleInspectTokscript = async (params: {
+    queryOrUrls: string;
+    platformHint: 'auto' | 'tiktok' | 'instagram' | 'youtube';
+  }) => {
+    setTokscriptError(null);
+    setIsInspectingTokscript(true);
+    try {
+      const res = await fetch('/api/tokscript/inspect', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...params,
+          aiProvider: scoutAiProvider,
+          customModel: scoutCustomModel,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'TokScript lookup failed.');
+      setTokscriptItems(data.items || []);
+      if (Array.isArray(data.accounts)) setTokscriptAccounts(data.accounts);
+      setTokscriptMetaNote(
+        data.viaTokscriptMcp
+          ? `Fetched via ${data.slotLabel} (Pool: ${data.poolSize} slot${data.poolSize === 1 ? '' : 's'})`
+          : 'Public preview mode (connect TokScript MCP account or TOKSCRIPT_TOKENS for exact metrics & full transcripts)'
+      );
+    } catch (err) {
+      setTokscriptError(err instanceof Error ? err.message : 'Failed to inspect video/creator.');
+    } finally {
+      setIsInspectingTokscript(false);
+    }
+  };
+
+  const handleSendTokscriptToStudio = (item: TokscriptInspectItem) => {
+    const metricsBits = [
+      item.metrics.views ? `${item.metrics.views.toLocaleString()} views` : null,
+      item.metrics.likes ? `${item.metrics.likes.toLocaleString()} likes` : null,
+      item.metrics.comments ? `${item.metrics.comments.toLocaleString()} comments` : null,
+      item.metrics.shares ? `${item.metrics.shares.toLocaleString()} shares` : null,
+    ].filter(Boolean);
+
+    const formatted = `${item.title}\nCreator: ${item.creator} (${item.platform})${
+      metricsBits.length ? `\nEngagement: ${metricsBits.join(' · ')}` : ''
+    }${item.url ? `\nSource: ${item.url}` : ''}\n\nTranscript / Notes:\n${item.transcript}`;
+
+    setStoryInput(formatted);
+    setQuickVerification(null);
+    setBriefing(null);
+    setHooks([]);
+    setDeck(null);
+    setActiveSection('studio');
+    setMobileTab('editor');
+  };
+
+  const handleSendTokscriptToBrain = (item: TokscriptInspectItem) => {
+    const payload = item.url
+      ? `${item.url}\nTranscript & engagement context (${item.metrics.views ?? '?'} views, ${item.metrics.likes ?? '?'} likes): ${item.transcript}`
+      : `Creator ${item.creator} — ${item.title}\n${item.transcript}`;
+    handleBrainIngest(item.url ? 'batch-links' : 'transcripts', payload);
+    setActiveSection('brain');
+  };
+
+  const handleSendTestInboundWebhook = async () => {
+    setWebhookError(null);
+    setWebhookStatusMsg(null);
+    try {
+      const res = await fetch('/api/webhooks/inbound', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'Test Trigger',
+          headline: 'Test Viral Story Pushed via Webhook',
+          url: 'https://www.bbc.com/news',
+          notes: 'Sample payload sent from the Connections & MCP webhook tester.',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Webhook test failed.');
+      setInboundWebhooks(data.items || []);
+      setWebhookStatusMsg('Test incoming webhook received and added to inbox.');
+    } catch (err) {
+      setWebhookError(err instanceof Error ? err.message : 'Webhook test failed.');
+    }
+  };
+
+  const handleDeleteInboundWebhook = async (id: string) => {
+    setWebhookError(null);
+    try {
+      const res = await fetch(`/api/webhooks/inbound/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Delete failed.');
+      setInboundWebhooks(data.items || []);
+    } catch (err) {
+      setWebhookError(err instanceof Error ? err.message : 'Could not delete webhook item.');
+    }
+  };
+
+  const handleDispatchWebhook = async (event: string, payload: unknown) => {
+    if (!outboundWebhookUrl.trim()) return;
+    setWebhookError(null);
+    setWebhookStatusMsg(null);
+    setIsPushingWebhook(true);
+    try {
+      const res = await fetch('/api/webhooks/dispatch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetUrl: outboundWebhookUrl.trim(),
+          event,
+          payload,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Outgoing webhook failed.');
+      setWebhookStatusMsg(`Sent "${event}" payload to webhook (HTTP ${data.status}).`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Outgoing webhook failed.';
+      setWebhookError(msg);
+      if (activeSection === 'studio') setStudioError(msg);
+    } finally {
+      setIsPushingWebhook(false);
+    }
+  };
+
+  const handleLoadWebhookIntoStudio = (item: InboundWebhookItem) => {
+    const text = `${item.headline}${item.notes ? `\n\n${item.notes}` : ''}${
+      item.url ? `\nSource: ${item.url}` : ''
+    }`;
+    setStoryInput(text);
     setQuickVerification(null);
     setBriefing(null);
     setHooks([]);
@@ -1188,6 +1579,7 @@ export default function App() {
         onSelectSection={setActiveSection}
         savedCount={savedScripts.length}
         brainCount={brainMemories.length}
+        mcpCount={tokscriptAccounts.length}
         onOpenSaved={() => setIsSavedDrawerOpen(true)}
         onNewStory={handleNewStory}
       />
@@ -1282,6 +1674,11 @@ export default function App() {
                       setStoryInput((prev) => (prev ? `${prev} ${spoken}` : spoken))
                     )
                   }
+                  studioAiProvider={studioAiProvider}
+                  onChangeStudioAiProvider={setStudioAiProvider}
+                  studioCustomModel={studioCustomModel}
+                  onChangeStudioCustomModel={setStudioCustomModel}
+                  providerAvailability={providerAvailability}
                 />
               </div>
 
@@ -1369,6 +1766,12 @@ export default function App() {
                       voice.toggleListening('edit-chat', onTranscript)
                     }
                     toneCoach={toneCoach}
+                    onPushToWebhook={
+                      outboundWebhookUrl.trim() && deck
+                        ? () => void handleDispatchWebhook('script.ready', deck)
+                        : undefined
+                    }
+                    isPushingWebhook={isPushingWebhook}
                   />
                 )}
               </div>
@@ -1389,6 +1792,11 @@ export default function App() {
             onSaveScoutStory={handleSaveScoutStory}
             onDeleteSavedScoutStory={handleDeleteSavedScoutStory}
             onVerifyScoutStory={handleVerifyScoutStory}
+            scoutAiProvider={scoutAiProvider}
+            onChangeScoutAiProvider={setScoutAiProvider}
+            scoutCustomModel={scoutCustomModel}
+            onChangeScoutCustomModel={setScoutCustomModel}
+            providerAvailability={providerAvailability}
           />
         )}
 
@@ -1422,6 +1830,41 @@ export default function App() {
             onDeleteMemory={(id) =>
               setBrainMemories((prev) => prev.filter((m) => m.id !== id))
             }
+          />
+        )}
+
+        {activeSection === 'integrations' && (
+          <IntegrationsView
+            providerAvailability={providerAvailability}
+            tokscriptAccounts={tokscriptAccounts}
+            tokscriptTools={tokscriptTools}
+            tokscriptItems={tokscriptItems}
+            tokscriptMetaNote={tokscriptMetaNote}
+            isConnectingTokscript={isConnectingTokscript}
+            isLoadingTools={isLoadingTokscriptTools}
+            isInspectingTokscript={isInspectingTokscript}
+            tokscriptError={tokscriptError}
+            onConnectTokscriptOAuth={handleConnectTokscriptOAuth}
+            onDisconnectTokscriptSlot={handleDisconnectTokscriptSlot}
+            onDiscoverTokscriptTools={handleDiscoverTokscriptTools}
+            onInspectTokscript={handleInspectTokscript}
+            onSendTokscriptToStudio={handleSendTokscriptToStudio}
+            onSendTokscriptToBrain={handleSendTokscriptToBrain}
+            inboundWebhooks={inboundWebhooks}
+            outboundWebhookUrl={outboundWebhookUrl}
+            onChangeOutboundWebhookUrl={setOutboundWebhookUrl}
+            onRefreshWebhooks={refreshWebhooks}
+            onSendTestInboundWebhook={handleSendTestInboundWebhook}
+            onDeleteInboundWebhook={handleDeleteInboundWebhook}
+            onTestOutboundWebhook={() =>
+              handleDispatchWebhook('webhook.test', {
+                app: 'Gali News Studio',
+                message: 'Test webhook connection verified',
+              })
+            }
+            onLoadWebhookIntoStudio={handleLoadWebhookIntoStudio}
+            webhookStatusMsg={webhookStatusMsg}
+            webhookError={webhookError}
           />
         )}
       </main>

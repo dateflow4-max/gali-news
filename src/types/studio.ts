@@ -30,7 +30,7 @@ export type FormatStyle = 'caption-breaks' | 'paragraphs';
 
 export type WorkflowMode = 'guided' | 'quick';
 
-export type WorkspaceSection = 'studio' | 'scout' | 'brain';
+export type WorkspaceSection = 'studio' | 'scout' | 'brain' | 'integrations';
 
 export interface GroundingSource {
   title: string;
@@ -108,11 +108,74 @@ export interface ScriptBeat {
 
 export type DurationMode = 'auto' | 'manual';
 
-export type BrainAiProvider =
+export type AiModelChoice =
   | 'gemini-lite'
   | 'gemini-primary'
   | 'openrouter-deepseek'
-  | 'openrouter-custom';
+  | 'openrouter-custom'
+  | 'openai-gpt4o'
+  | 'anthropic-claude'
+  | 'groq-llama';
+
+export type BrainAiProvider = AiModelChoice;
+
+export interface ProviderAvailability {
+  hasGemini: boolean;
+  hasOpenRouter: boolean;
+  hasOpenAI: boolean;
+  hasAnthropic: boolean;
+  hasGroq: boolean;
+  tokscriptEnvSlots: number;
+  hasWebhookSecret: boolean;
+}
+
+export interface TokscriptAccountSlot {
+  id: string;
+  label: string;
+  source: 'oauth' | 'env';
+  status: 'ready' | 'cooldown' | 'expired';
+  callCount: number;
+  connectedAt: string;
+  lastError?: string | null;
+  rateLimitedUntil?: number | null;
+}
+
+export interface TokscriptMcpTool {
+  name: string;
+  description: string;
+}
+
+export interface TokscriptEngagementMetrics {
+  views?: number | null;
+  likes?: number | null;
+  comments?: number | null;
+  shares?: number | null;
+  bookmarks?: number | null;
+  engagementRate?: string | null;
+}
+
+export interface TokscriptInspectItem {
+  id: string;
+  url: string;
+  platform: string;
+  creator: string;
+  title: string;
+  caption?: string;
+  transcript: string;
+  metrics: TokscriptEngagementMetrics;
+  publishedAt?: string;
+  slotLabel?: string;
+}
+
+export interface InboundWebhookItem {
+  id: string;
+  receivedAt: string;
+  source: string;
+  headline: string;
+  url: string;
+  notes: string;
+  payloadPreview: string;
+}
 
 export interface ProductionDeck {
   id: string;
@@ -175,6 +238,7 @@ export interface ScoutBatchMeta {
   rejectedNotes: string[];
   verifiedAt: string;
   searchUsed: boolean;
+  rssPoolCount?: number;
 }
 
 export interface SavedScoutStory {

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -9,6 +10,22 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { GenerateContentResponse, Schema } from '@google/genai';
 import type { Request, Response } from 'express';
 import { CREATOR_VOICE_EXAMPLES, SCOUT_METHODOLOGY_PROMPT } from './src/server/prompts.ts';
+import {
+  addInboundWebhookItem,
+  assertSafeOutboundWebhookUrl,
+  callTokscriptWithFailover,
+  completeTokscriptOAuthCallback,
+  createTokscriptAuthUrl,
+  deleteInboundWebhookItem,
+  getEnvTokscriptSlotCount,
+  getOrCreateSessionId,
+  inspectViaTokscriptMcp,
+  isAllowedRequestOrigin,
+  listInboundWebhookItems,
+  listPublicSlots,
+  removeSessionSlot,
+  renderTokscriptCallbackHtml,
+} from './src/server/tokscriptMcp.ts';
 
 dotenv.config();
 
@@ -226,6 +243,275 @@ async function callOpenRouterFallback(params: {
   };
 }
 
+function isOpenRouterChoice(aiProvider?: string): boolean {
+  return aiProvider === 'openrouter-deepseek' || aiProvider === 'openrouter-custom';
+}
+
+function resolveOpenRouterSlug(aiProvider?: string, customModel?: string): string {
+  if (aiProvider === 'openrouter-custom' && customModel?.trim()) {
+    return customModel.trim();
+  }
+  return 'deepseek/deepseek-chat';
+}
+
+function resolveGeminiModel(aiProvider?: string, defaultModel: string = PRIMARY_MODEL): string {
+  if (aiProvider === 'gemini-lite') return LITE_FALLBACK_MODEL;
+  if (aiProvider === 'gemini-primary') return PRIMARY_MODEL;
+  return defaultModel;
+}
+
+async function callDirectOpenAiCompatible<T>(params: {
+  endpoint: string;
+  apiKey: string;
+  providerName: string;
+  model: string;
+  prompt: string;
+  systemInstruction?: string;
+  schema: Schema;
+}): Promise<T> {
+  const messages: Array<{ role: string; content: string }> = [];
+  if (params.systemInstruction) {
+    messages.push({ role: 'system', content: params.systemInstruction });
+  }
+  messages.push({
+    role: 'user',
+    content: `${params.prompt}\n\nReturn ONLY a single valid JSON object matching this schema:\n${JSON.stringify(params.schema, null, 2)}`,
+  });
+
+  const res = await fetch(params.endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${params.apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: params.model,
+      messages,
+      response_format: { type: 'json_object' },
+    }),
+    signal: AbortSignal.timeout(45000),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`${params.providerName} error (${res.status}): ${errText.slice(0, 300)}`);
+  }
+  const json = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const content = json.choices?.[0]?.message?.content || '{}';
+  const parsed = parseJsonFromText<T>(content);
+  if (!parsed) {
+    throw new Error(`${params.providerName} (${params.model}) returned invalid JSON.`);
+  }
+  return parsed;
+}
+
+async function callDirectAnthropic<T>(params: {
+  apiKey: string;
+  model?: string;
+  prompt: string;
+  systemInstruction?: string;
+  schema: Schema;
+}): Promise<T> {
+  const chosenModel = params.model || 'claude-sonnet-4-20250514';
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'x-api-key': params.apiKey,
+      'anthropic-version': '2023-06-01',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: chosenModel,
+      max_tokens: 4096,
+      ...(params.systemInstruction ? { system: params.systemInstruction } : {}),
+      messages: [
+        {
+          role: 'user',
+          content: `${params.prompt}\n\nReturn ONLY a single valid JSON object matching this schema:\n${JSON.stringify(params.schema, null, 2)}`,
+        },
+      ],
+    }),
+    signal: AbortSignal.timeout(45000),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Anthropic error (${res.status}): ${errText.slice(0, 300)}`);
+  }
+  const json = (await res.json()) as {
+    content?: Array<{ type?: string; text?: string }>;
+  };
+  const rawText = (json.content || []).map((c) => c.text || '').join('\n');
+  const parsed = parseJsonFromText<T>(rawText);
+  if (!parsed) {
+    throw new Error(`Anthropic (${chosenModel}) returned invalid JSON.`);
+  }
+  return parsed;
+}
+
+async function generateGroundedWithProvider<T>(params: {
+  aiProvider?: string;
+  customModel?: string;
+  defaultGeminiModel?: string;
+  prompt: string;
+  schema: Schema;
+  systemInstruction?: string;
+  allowSearchFallback?: boolean;
+  useUrlContext?: boolean;
+  thinkingLevel?: ThinkingLevel;
+}): Promise<{ data: T; sources: ExtractedSource[]; searchUsed: boolean }> {
+  if (isOpenRouterChoice(params.aiProvider)) {
+    const modelSlug = resolveOpenRouterSlug(params.aiProvider, params.customModel);
+    const { response, searchUsed } = await callOpenRouterFallback({
+      contents: `${params.prompt}\n\nOUTPUT FORMAT REQUIREMENT:\nReturn ONLY a single valid JSON object matching the requested fields. Do NOT output markdown prose before or after the JSON.`,
+      systemInstruction: params.systemInstruction,
+      responseSchema: params.schema,
+      model: modelSlug,
+      useSearch: true,
+    });
+    const parsed = parseJsonFromText<T>(response.text ?? '{}');
+    if (!parsed) {
+      throw new Error(`OpenRouter (${modelSlug}) returned invalid JSON.`);
+    }
+    return {
+      data: parsed,
+      sources: extractGroundingSources(response),
+      searchUsed,
+    };
+  }
+
+  if (params.aiProvider === 'openai-gpt4o') {
+    const key = process.env.OPENAI_API_KEY;
+    if (!key) throw new Error('OPENAI_API_KEY is not configured in Secrets / .env.');
+    const data = await callDirectOpenAiCompatible<T>({
+      endpoint: 'https://api.openai.com/v1/chat/completions',
+      apiKey: key,
+      providerName: 'OpenAI',
+      model: 'gpt-4o-mini',
+      prompt: params.prompt,
+      systemInstruction: params.systemInstruction,
+      schema: params.schema,
+    });
+    return { data, sources: [], searchUsed: false };
+  }
+
+  if (params.aiProvider === 'anthropic-claude') {
+    const key = process.env.ANTHROPIC_API_KEY;
+    if (!key) throw new Error('ANTHROPIC_API_KEY is not configured in Secrets / .env.');
+    const data = await callDirectAnthropic<T>({
+      apiKey: key,
+      prompt: params.prompt,
+      systemInstruction: params.systemInstruction,
+      schema: params.schema,
+    });
+    return { data, sources: [], searchUsed: false };
+  }
+
+  if (params.aiProvider === 'groq-llama') {
+    const key = process.env.GROQ_API_KEY;
+    if (!key) throw new Error('GROQ_API_KEY is not configured in Secrets / .env.');
+    const data = await callDirectOpenAiCompatible<T>({
+      endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: key,
+      providerName: 'Groq',
+      model: 'llama-3.3-70b-versatile',
+      prompt: params.prompt,
+      systemInstruction: params.systemInstruction,
+      schema: params.schema,
+    });
+    return { data, sources: [], searchUsed: false };
+  }
+
+  const ai = getAiClient();
+  const preferredModel = resolveGeminiModel(params.aiProvider, params.defaultGeminiModel || PRIMARY_MODEL);
+  return await generateGroundedJsonSingleCall<T>(
+    ai,
+    params.prompt,
+    params.schema,
+    params.systemInstruction,
+    params.allowSearchFallback ?? true,
+    Boolean(params.useUrlContext),
+    preferredModel,
+    params.thinkingLevel ?? ThinkingLevel.LOW
+  );
+}
+
+async function generateStructuredWithProvider<T>(params: {
+  aiProvider?: string;
+  customModel?: string;
+  defaultGeminiModel?: string;
+  prompt: string;
+  schema: Schema;
+  systemInstruction?: string;
+  thinkingLevel?: ThinkingLevel;
+}): Promise<T> {
+  if (isOpenRouterChoice(params.aiProvider)) {
+    const modelSlug = resolveOpenRouterSlug(params.aiProvider, params.customModel);
+    const { response } = await callOpenRouterFallback({
+      contents: params.prompt,
+      systemInstruction: params.systemInstruction,
+      responseSchema: params.schema,
+      model: modelSlug,
+      useSearch: false,
+    });
+    const parsed = parseJsonFromText<T>(response.text ?? '{}');
+    if (parsed) return parsed;
+    throw new Error(`OpenRouter (${modelSlug}) returned invalid JSON.`);
+  }
+
+  if (params.aiProvider === 'openai-gpt4o') {
+    const key = process.env.OPENAI_API_KEY;
+    if (!key) throw new Error('OPENAI_API_KEY is not configured in Secrets / .env.');
+    return await callDirectOpenAiCompatible<T>({
+      endpoint: 'https://api.openai.com/v1/chat/completions',
+      apiKey: key,
+      providerName: 'OpenAI',
+      model: 'gpt-4o-mini',
+      prompt: params.prompt,
+      systemInstruction: params.systemInstruction,
+      schema: params.schema,
+    });
+  }
+
+  if (params.aiProvider === 'anthropic-claude') {
+    const key = process.env.ANTHROPIC_API_KEY;
+    if (!key) throw new Error('ANTHROPIC_API_KEY is not configured in Secrets / .env.');
+    return await callDirectAnthropic<T>({
+      apiKey: key,
+      prompt: params.prompt,
+      systemInstruction: params.systemInstruction,
+      schema: params.schema,
+    });
+  }
+
+  if (params.aiProvider === 'groq-llama') {
+    const key = process.env.GROQ_API_KEY;
+    if (!key) throw new Error('GROQ_API_KEY is not configured in Secrets / .env.');
+    return await callDirectOpenAiCompatible<T>({
+      endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+      apiKey: key,
+      providerName: 'Groq',
+      model: 'llama-3.3-70b-versatile',
+      prompt: params.prompt,
+      systemInstruction: params.systemInstruction,
+      schema: params.schema,
+    });
+  }
+
+  const ai = getAiClient();
+  const preferredModel = resolveGeminiModel(params.aiProvider, params.defaultGeminiModel || PRIMARY_MODEL);
+  return await generateStructuredJson<T>(
+    ai,
+    params.prompt,
+    params.schema,
+    params.systemInstruction,
+    preferredModel,
+    params.thinkingLevel ?? ThinkingLevel.LOW
+  );
+}
+
 async function generateBrainJson<T>(params: {
   aiProvider?: string;
   customModel?: string;
@@ -236,43 +522,27 @@ async function generateBrainJson<T>(params: {
   useUrlContext?: boolean;
 }): Promise<T> {
   const provider = params.aiProvider || 'gemini-lite';
-  if (provider === 'openrouter-deepseek' || provider === 'openrouter-custom') {
-    const modelSlug =
-      provider === 'openrouter-custom' && params.customModel?.trim()
-        ? params.customModel.trim()
-        : 'deepseek/deepseek-chat';
-    const { response } = await callOpenRouterFallback({
-      contents: params.prompt,
-      systemInstruction: params.systemInstruction,
-      responseSchema: params.schema,
-      model: modelSlug,
-    });
-    const parsed = parseJsonFromText<T>(response.text ?? '{}');
-    if (parsed) return parsed;
-    throw new Error(`OpenRouter (${modelSlug}) returned invalid JSON.`);
-  }
-
-  const ai = getAiClient();
-  const preferredModel = provider === 'gemini-primary' ? PRIMARY_MODEL : LITE_FALLBACK_MODEL;
   if (params.useLiveTools) {
-    const grounded = await generateGroundedJsonSingleCall<T>(
-      ai,
-      params.prompt,
-      params.schema,
-      params.systemInstruction,
-      true,
-      Boolean(params.useUrlContext),
-      preferredModel
-    );
+    const grounded = await generateGroundedWithProvider<T>({
+      aiProvider: provider,
+      customModel: params.customModel,
+      defaultGeminiModel: LITE_FALLBACK_MODEL,
+      prompt: params.prompt,
+      schema: params.schema,
+      systemInstruction: params.systemInstruction,
+      allowSearchFallback: true,
+      useUrlContext: Boolean(params.useUrlContext),
+    });
     return grounded.data;
   }
-  return await generateStructuredJson<T>(
-    ai,
-    params.prompt,
-    params.schema,
-    params.systemInstruction,
-    preferredModel
-  );
+  return await generateStructuredWithProvider<T>({
+    aiProvider: provider,
+    customModel: params.customModel,
+    defaultGeminiModel: LITE_FALLBACK_MODEL,
+    prompt: params.prompt,
+    schema: params.schema,
+    systemInstruction: params.systemInstruction,
+  });
 }
 
 async function generateWithRetry(
@@ -583,12 +853,217 @@ interface ServerVerificationReport {
   sources: ExtractedSource[];
 }
 
+const SATIRE_OR_SPAM_DOMAINS = [
+  'theonion.com',
+  'babylonbee.com',
+  'clickhole.com',
+  'waterfordwhispersnews.com',
+  'worldnewsdailyreport.com',
+  'empirenews.net',
+  'thebeaverton.com',
+  'betootaadvocate.com',
+  'hard-drive.net',
+  'duffelblog.com',
+  'reductress.com',
+  'newsthump.com',
+  'thedailymash.co.uk',
+  'nationalreport.net',
+  'borowitz',
+];
+
+function extractSatireDomainMatch(text: string): string | null {
+  const lower = text.toLowerCase();
+  for (const domain of SATIRE_OR_SPAM_DOMAINS) {
+    if (lower.includes(domain)) return domain;
+  }
+  return null;
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractXmlTag(block: string, tagName: string): string {
+  const match = block.match(new RegExp(`<${tagName}[^>]*>([\\s\\S]*?)<\\/${tagName}>`, 'i'));
+  return match?.[1] ? decodeHtmlEntities(match[1]) : '';
+}
+
+interface VerifiedFeedItem {
+  feedId: string;
+  outlet: string;
+  beatHint: string;
+  title: string;
+  summary: string;
+  url: string;
+  publishedDate: string;
+  publishedMs: number;
+  isEvergreenSource: boolean;
+}
+
+async function fetchLiveCredibleFeedPool(
+  region: string,
+  activeCats: string[]
+): Promise<{ items: VerifiedFeedItem[]; blockedCount: number; blockedNotes: string[] }> {
+  const now = Date.now();
+  const maxNewsAgeMs = 14 * 24 * 60 * 60 * 1000; // Strict 14-day freshness window for news
+  const regionQuery = encodeURIComponent(`${region} news`);
+
+  const feeds: Array<{
+    url: string;
+    outlet: string;
+    beatHint: string;
+    isEvergreenSource?: boolean;
+  }> = [
+    { url: 'https://feeds.bbci.co.uk/news/world/rss.xml', outlet: 'BBC News', beatHint: 'Big World Events' },
+    { url: 'https://feeds.bbci.co.uk/news/business/rss.xml', outlet: 'BBC Business', beatHint: 'Business & Money' },
+    { url: 'https://feeds.bbci.co.uk/news/technology/rss.xml', outlet: 'BBC Tech', beatHint: 'AI & Tech Shocks' },
+    { url: 'https://feeds.bbci.co.uk/sport/rss.xml', outlet: 'BBC Sport', beatHint: 'Sports & Celebrity Drama' },
+    { url: 'https://www.aljazeera.com/xml/rss/all.xml', outlet: 'Al Jazeera', beatHint: 'Big World Events' },
+    { url: 'https://feeds.arstechnica.com/arstechnica/index', outlet: 'Ars Technica', beatHint: 'AI & Tech Shocks' },
+    { url: 'https://www.theverge.com/rss/index.xml', outlet: 'The Verge', beatHint: 'Creator & Internet Drama' },
+    {
+      url: 'https://www.smithsonianmag.com/rss/latest_articles/',
+      outlet: 'Smithsonian Magazine',
+      beatHint: 'Crazy But True / Real-Story Deep Dives',
+      isEvergreenSource: true,
+    },
+    { url: 'https://nilepost.co.ug/feed/', outlet: 'Nile Post', beatHint: 'Africa & Uganda Stories' },
+    { url: 'https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en', outlet: 'Google News Wire', beatHint: 'General News' },
+    {
+      url: `https://news.google.com/rss/search?q=${regionQuery}&hl=en-US&gl=US&ceid=US:en`,
+      outlet: `${region} News Wire`,
+      beatHint: 'Africa & Uganda Stories',
+    },
+  ];
+
+  // Skip unused beats lightly if user unchecked most categories, but keep core local + deep dive ready
+  const wantLocal =
+    activeCats.some((c) => c.toLowerCase().includes('africa') || c.toLowerCase().includes('uganda')) ||
+    region.toLowerCase() !== 'uganda';
+  const selectedFeeds = feeds.filter((f) => {
+    if (f.outlet === 'Nile Post' && region.toLowerCase() !== 'uganda' && !wantLocal) return false;
+    return true;
+  });
+
+  const results = await Promise.allSettled(
+    selectedFeeds.map(async (feed) => {
+      const res = await fetch(feed.url, {
+        signal: AbortSignal.timeout(4000),
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; GaliNewsStudio/1.0)' },
+      });
+      if (!res.ok) return [] as Array<VerifiedFeedItem & { rawBlocked?: string }>;
+      const xml = await res.text();
+      const blocks = xml.match(/<(?:item|entry)\b[\s\S]*?<\/(?:item|entry)>/gi) || [];
+
+      return blocks.slice(0, 12).map((block) => {
+        const title = extractXmlTag(block, 'title');
+        let link = extractXmlTag(block, 'link');
+        if (!link) {
+          const hrefMatch = block.match(/<link[^>]+href=["']([^"']+)["']/i);
+          link = hrefMatch?.[1] || '';
+        }
+        const pubRaw =
+          extractXmlTag(block, 'pubDate') ||
+          extractXmlTag(block, 'updated') ||
+          extractXmlTag(block, 'published');
+        const sourceTag = extractXmlTag(block, 'source');
+        const desc =
+          extractXmlTag(block, 'description') ||
+          extractXmlTag(block, 'summary') ||
+          extractXmlTag(block, 'content');
+        const parsedMs = pubRaw ? Date.parse(pubRaw) : NaN;
+        const validMs = Number.isFinite(parsedMs) ? parsedMs : 0;
+        const formattedDate = validMs
+          ? new Date(validMs).toLocaleDateString('en-US', {
+              month: 'short',
+              day: 'numeric',
+              year: 'numeric',
+            })
+          : 'Recent';
+
+        return {
+          feedId: '',
+          outlet: sourceTag || feed.outlet,
+          beatHint: feed.beatHint,
+          title,
+          summary: desc.slice(0, 320),
+          url: link,
+          publishedDate: formattedDate,
+          publishedMs: validMs,
+          isEvergreenSource: Boolean(feed.isEvergreenSource),
+        };
+      });
+    })
+  );
+
+  const seenTitles = new Set<string>();
+  const cleanItems: VerifiedFeedItem[] = [];
+  const blockedNotes: string[] = [];
+  let blockedCount = 0;
+
+  for (const r of results) {
+    if (r.status !== 'fulfilled') continue;
+    for (const item of r.value) {
+      if (!item.title || !item.url) continue;
+      const normTitle = item.title.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 60);
+      if (seenTitles.has(normTitle)) continue;
+
+      const satireMatch = extractSatireDomainMatch(`${item.url} ${item.outlet} ${item.title}`);
+      if (satireMatch || /\b(satire|parody)\b/i.test(item.title)) {
+        blockedCount += 1;
+        if (blockedNotes.length < 4) blockedNotes.push(`Blocked satire/parody: ${item.title}`);
+        continue;
+      }
+
+      if (!item.isEvergreenSource && item.publishedMs > 0 && now - item.publishedMs > maxNewsAgeMs) {
+        blockedCount += 1;
+        if (blockedNotes.length < 4) {
+          blockedNotes.push(`Dropped old article (${item.publishedDate}): ${item.title}`);
+        }
+        continue;
+      }
+
+      seenTitles.add(normTitle);
+      cleanItems.push({
+        ...item,
+        feedId: `feed_${cleanItems.length + 1}`,
+      });
+    }
+  }
+
+  return { items: cleanItems.slice(0, 55), blockedCount, blockedNotes };
+}
+
 async function verifyStoryWithLiveSearch(
-  ai: GoogleGenAI,
   storyText: string,
-  options?: { allowNonNews?: boolean }
+  options?: { allowNonNews?: boolean; aiProvider?: string; customModel?: string }
 ): Promise<ServerVerificationReport> {
   const today = getTodayContext();
+  const satireDomain = extractSatireDomainMatch(storyText);
+  if (satireDomain) {
+    return {
+      verdict: 'false-or-satire',
+      confidenceLabel: 'Known Satire Domain Blocked',
+      publishedDate: 'Satire / Parody',
+      isRecentNews: false,
+      summary: `The link or text references "${satireDomain}", a known satire/parody outlet (0 AI credits spent verifying).`,
+      realFactsCorrection: 'Do not report satirical articles as real news.',
+      checkedAt: today.readable,
+      searchUsed: false,
+      sources: [],
+    };
+  }
+
   const schema: Schema = {
     type: Type.OBJECT,
     properties: {
@@ -609,16 +1084,18 @@ async function verifyStoryWithLiveSearch(
     ],
   };
 
-  const { data, sources, searchUsed } = await generateGroundedJsonSingleCall<{
+  const { data, sources, searchUsed } = await generateGroundedWithProvider<{
     verdict: string;
     confidenceLabel: string;
     publishedDate: string;
     isRecentNews: boolean;
     summary: string;
     realFactsCorrection?: string;
-  }>(
-    ai,
-    `${today.directive}
+  }>({
+    aiProvider: options?.aiProvider,
+    customModel: options?.customModel,
+    defaultGeminiModel: PRIMARY_MODEL,
+    prompt: `${today.directive}
 
 You are a ruthless investigative fact-checker verifying a story or viral headline BEFORE a video creator films it.
 Use live Google Search right now to check authoritative news reporting (Reuters, AP, BBC, AFP, ESPN, official club/company/government statements, Snopes/AFP Fact Check, or credible local outlets).
@@ -653,12 +1130,11 @@ Return ONLY valid JSON:
   "realFactsCorrection": "If false, misleading, or old, state the actual verified facts here; otherwise empty string."
 }`,
     schema,
-    `You are a skeptical newsroom fact-checker. NEVER validate an unverified viral rumor. Today is ${today.readable} (${today.isoDate}). Output JSON only.`,
-    false,
-    false,
-    undefined,
-    ThinkingLevel.MEDIUM
-  );
+    systemInstruction: `You are a skeptical newsroom fact-checker. NEVER validate an unverified viral rumor. Today is ${today.readable} (${today.isoDate}). Output JSON only.`,
+    allowSearchFallback: false,
+    useUrlContext: false,
+    thinkingLevel: ThinkingLevel.MEDIUM,
+  });
 
   const normalizedVerdict: VerificationVerdict = (
     ['verified', 'mixed', 'false-or-satire', 'outdated', 'unverified'].includes(data.verdict)
@@ -680,22 +1156,26 @@ Return ONLY valid JSON:
 }
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '2mb' }));
 
 // 0. Live Google Search Fact-Check & Freshness Audit
 app.post('/api/verify-story', async (req: Request, res: Response) => {
   try {
-    const { storyInput, allowNonNews } = req.body as {
+    const { storyInput, allowNonNews, aiProvider, customModel } = req.body as {
       storyInput?: string;
       allowNonNews?: boolean;
+      aiProvider?: string;
+      customModel?: string;
     };
     if (!storyInput?.trim()) {
       res.status(400).json({ error: 'Enter a headline, claim, or story first to verify it.' });
       return;
     }
-    const ai = getAiClient();
-    const verification = await verifyStoryWithLiveSearch(ai, storyInput.trim(), {
+    const verification = await verifyStoryWithLiveSearch(storyInput.trim(), {
       allowNonNews: Boolean(allowNonNews),
+      aiProvider,
+      customModel,
     });
     res.json(verification);
   } catch (err) {
@@ -707,10 +1187,13 @@ app.post('/api/verify-story', async (req: Request, res: Response) => {
 // 1. Live Web Research Briefing + Fact-Check Gate + 5 Tailored Creator Questions
 app.post('/api/research-briefing', async (req: Request, res: Response) => {
   try {
-    const { storyInput, mode, audience } = req.body as {
+    const { storyInput, mode, audience, existingVerification, aiProvider, customModel } = req.body as {
       storyInput?: string;
       mode?: string;
       audience?: string;
+      existingVerification?: ServerVerificationReport | null;
+      aiProvider?: string;
+      customModel?: string;
     };
 
     if (!storyInput?.trim()) {
@@ -718,7 +1201,6 @@ app.post('/api/research-briefing', async (req: Request, res: Response) => {
       return;
     }
 
-    const ai = getAiClient();
     const today = getTodayContext();
     const schema: Schema = {
       type: Type.OBJECT,
@@ -771,7 +1253,7 @@ app.post('/api/research-briefing', async (req: Request, res: Response) => {
       ],
     };
 
-    const { data, sources, searchUsed } = await generateGroundedJsonSingleCall<{
+    const { data, sources, searchUsed } = await generateGroundedWithProvider<{
       headline: string;
       summary: string;
       keyFacts: string[];
@@ -786,9 +1268,11 @@ app.post('/api/research-briefing', async (req: Request, res: Response) => {
         realFactsCorrection?: string;
       };
       interviewQuestions: Array<{ id: string; question: string; placeholder: string }>;
-    }>(
-      ai,
-      `${today.directive}
+    }>({
+      aiProvider,
+      customModel,
+      defaultGeminiModel: PRIMARY_MODEL,
+      prompt: `${today.directive}
 
 Use live Google Search to BOTH fact-check and research this topic for a short-form TikTok creator, then return a single JSON object.
 
@@ -828,33 +1312,33 @@ JSON Schema to return:
   ]
 }`,
       schema,
-      `You are a skeptical, investigative newsroom producer & fact-checker briefing a TikTok creator. ${today.directive} NEVER validate fabricated rumors or misreport old stories as breaking today. Output valid JSON only.`,
-      false,
-      false,
-      undefined,
-      ThinkingLevel.MEDIUM
-    );
+      systemInstruction: `You are a skeptical, investigative newsroom producer & fact-checker briefing a TikTok creator. ${today.directive} NEVER validate fabricated rumors or misreport old stories as breaking today. Output valid JSON only.`,
+      allowSearchFallback: false,
+      useUrlContext: false,
+      thinkingLevel: ThinkingLevel.MEDIUM,
+    });
 
     const rawV = data.verification;
     const normalizedVerdict: VerificationVerdict = (
       rawV && ['verified', 'mixed', 'false-or-satire', 'outdated', 'unverified'].includes(rawV.verdict)
         ? rawV.verdict
-        : searchUsed
-          ? 'unverified'
-          : 'unverified'
+        : 'unverified'
     ) as VerificationVerdict;
 
-    const verificationReport: ServerVerificationReport = {
-      verdict: normalizedVerdict,
-      confidenceLabel: rawV?.confidenceLabel || normalizedVerdict,
-      publishedDate: rawV?.publishedDate || 'Unknown',
-      isRecentNews: Boolean(rawV?.isRecentNews),
-      summary: rawV?.summary || '',
-      realFactsCorrection: rawV?.realFactsCorrection?.trim() || '',
-      checkedAt: today.readable,
-      searchUsed,
-      sources,
-    };
+    const verificationReport: ServerVerificationReport =
+      existingVerification && existingVerification.verdict
+        ? existingVerification
+        : {
+            verdict: normalizedVerdict,
+            confidenceLabel: rawV?.confidenceLabel || normalizedVerdict,
+            publishedDate: rawV?.publishedDate || 'Unknown',
+            isRecentNews: Boolean(rawV?.isRecentNews),
+            summary: rawV?.summary || '',
+            realFactsCorrection: rawV?.realFactsCorrection?.trim() || '',
+            checkedAt: today.readable,
+            searchUsed,
+            sources,
+          };
 
     res.json({
       headline: data.headline,
@@ -877,7 +1361,17 @@ JSON Schema to return:
 // 2. Generate 5 Distinct Viral Hooks
 app.post('/api/generate-hooks', async (req: Request, res: Response) => {
   try {
-    const { storyInput, briefing, answers, audience, mode, vibe, brainMemories } = req.body as {
+    const {
+      storyInput,
+      briefing,
+      answers,
+      audience,
+      mode,
+      vibe,
+      brainMemories,
+      aiProvider,
+      customModel,
+    } = req.body as {
       storyInput?: string;
       briefing?: unknown;
       answers?: Array<{ question: string; answer: string }>;
@@ -885,6 +1379,8 @@ app.post('/api/generate-hooks', async (req: Request, res: Response) => {
       mode?: string;
       vibe?: string | string[];
       brainMemories?: BrainMemoryInput[];
+      aiProvider?: string;
+      customModel?: string;
     };
 
     if (!storyInput?.trim()) {
@@ -892,7 +1388,6 @@ app.post('/api/generate-hooks', async (req: Request, res: Response) => {
       return;
     }
 
-    const ai = getAiClient();
     const today = getTodayContext();
     const schema: Schema = {
       type: Type.OBJECT,
@@ -914,11 +1409,13 @@ app.post('/api/generate-hooks', async (req: Request, res: Response) => {
       required: ['hooks'],
     };
 
-    const result = await generateStructuredJson<{
+    const result = await generateStructuredWithProvider<{
       hooks: Array<{ id: string; styleLabel: string; hookText: string; whyItWorks: string }>;
-    }>(
-      ai,
-      `${today.directive}
+    }>({
+      aiProvider,
+      customModel,
+      defaultGeminiModel: PRIMARY_MODEL,
+      prompt: `${today.directive}
 Write 5 genuinely scroll-stopping TikTok spoken opening hooks for this story — the exact first line the creator says into the camera in the first 2 to 5 seconds.
 
 Story Input: ${storyInput}
@@ -946,10 +1443,9 @@ BANNED HOOK PHRASES:
 - NEVER write poetic fluff like "hundreds of millions of dollars and an army of artists", "In a shocking turn of events", "Here is what you need to know", "This changes everything", "Let's talk about", or "Think about a [unrelated country] family".
 - Do NOT write two long clunky sentences when one sharp line hits twice as hard.`,
       schema,
-      CREATOR_VOICE_EXAMPLES,
-      undefined,
-      ThinkingLevel.MEDIUM
-    );
+      systemInstruction: CREATOR_VOICE_EXAMPLES,
+      thinkingLevel: ThinkingLevel.MEDIUM,
+    });
 
     res.json({ hooks: (result.hooks || []).slice(0, 5) });
   } catch (err) {
@@ -973,8 +1469,11 @@ app.post('/api/generate-script', async (req: Request, res: Response) => {
       customHook,
       selectedAngle,
       briefing,
+      existingVerification,
       answers,
       brainMemories,
+      aiProvider,
+      customModel,
     } = req.body as {
       storyInput?: string;
       mode?: string | string[];
@@ -992,8 +1491,11 @@ app.post('/api/generate-script', async (req: Request, res: Response) => {
         verification?: ServerVerificationReport;
         [key: string]: unknown;
       } | null;
+      existingVerification?: ServerVerificationReport | null;
       answers?: Array<{ question: string; answer: string }>;
       brainMemories?: BrainMemoryInput[];
+      aiProvider?: string;
+      customModel?: string;
     };
 
     if (!storyInput?.trim()) {
@@ -1001,7 +1503,6 @@ app.post('/api/generate-script', async (req: Request, res: Response) => {
       return;
     }
 
-    const ai = getAiClient();
     const today = getTodayContext();
     const isAutoDuration = Boolean(autoDuration);
     const targetSeconds = Math.max(15, Math.min(180, Number(durationSeconds) || 60));
@@ -1013,13 +1514,17 @@ app.post('/api/generate-script', async (req: Request, res: Response) => {
       modeString.toLowerCase().includes('story discovery') ||
       modeString.toLowerCase().includes('world gone wild');
 
-    let activeVerification: ServerVerificationReport | undefined = briefing?.verification;
-    let groundingSources: ExtractedSource[] = briefing?.sources ?? [];
-    let searchUsed = Boolean(briefing?.searchUsed);
+    let activeVerification: ServerVerificationReport | undefined =
+      briefing?.verification || existingVerification || undefined;
+    let groundingSources: ExtractedSource[] =
+      briefing?.sources ?? existingVerification?.sources ?? [];
+    let searchUsed = Boolean(briefing?.searchUsed || existingVerification?.searchUsed);
 
     if (!activeVerification) {
-      activeVerification = await verifyStoryWithLiveSearch(ai, storyInput.trim(), {
+      activeVerification = await verifyStoryWithLiveSearch(storyInput.trim(), {
         allowNonNews: allowNonNewsMode,
+        aiProvider,
+        customModel,
       });
       searchUsed = activeVerification.searchUsed || searchUsed;
       if (activeVerification.sources.length > 0) {
@@ -1211,16 +1716,17 @@ Provide 7-10 rich sources (spanning Articles, YouTube videos, X posts, Instagram
     };
 
     if (!briefing) {
-      const grounded = await generateGroundedJsonSingleCall<typeof generated>(
-        ai,
-        scriptPrompt,
+      const grounded = await generateGroundedWithProvider<typeof generated>({
+        aiProvider,
+        customModel,
+        defaultGeminiModel: PRIMARY_MODEL,
+        prompt: scriptPrompt,
         schema,
-        CREATOR_VOICE_EXAMPLES,
-        false,
-        false,
-        undefined,
-        ThinkingLevel.MEDIUM
-      );
+        systemInstruction: CREATOR_VOICE_EXAMPLES,
+        allowSearchFallback: false,
+        useUrlContext: false,
+        thinkingLevel: ThinkingLevel.MEDIUM,
+      });
       generated = grounded.data;
       searchUsed = searchUsed || grounded.searchUsed;
       if (grounded.sources.length > 0) {
@@ -1230,14 +1736,15 @@ Provide 7-10 rich sources (spanning Articles, YouTube videos, X posts, Instagram
         }
       }
     } else {
-      generated = await generateStructuredJson<typeof generated>(
-        ai,
-        scriptPrompt,
+      generated = await generateStructuredWithProvider<typeof generated>({
+        aiProvider,
+        customModel,
+        defaultGeminiModel: PRIMARY_MODEL,
+        prompt: scriptPrompt,
         schema,
-        CREATOR_VOICE_EXAMPLES,
-        undefined,
-        ThinkingLevel.MEDIUM
-      );
+        systemInstruction: CREATOR_VOICE_EXAMPLES,
+        thinkingLevel: ThinkingLevel.MEDIUM,
+      });
     }
 
     // Combine AI sources with real verified grounding URLs
@@ -1361,7 +1868,7 @@ Provide 7-10 rich sources (spanning Articles, YouTube videos, X posts, Instagram
 // 4. Conversational Script Edit Chat
 app.post('/api/edit-script', async (req: Request, res: Response) => {
   try {
-    const { currentDeck, editInstruction, formatStyle } = req.body as {
+    const { currentDeck, editInstruction, formatStyle, aiProvider, customModel } = req.body as {
       currentDeck?: {
         title: string;
         hook: string;
@@ -1372,6 +1879,8 @@ app.post('/api/edit-script', async (req: Request, res: Response) => {
       };
       editInstruction?: string;
       formatStyle?: string;
+      aiProvider?: string;
+      customModel?: string;
     };
 
     if (!currentDeck || !editInstruction?.trim()) {
@@ -1379,7 +1888,6 @@ app.post('/api/edit-script', async (req: Request, res: Response) => {
       return;
     }
 
-    const ai = getAiClient();
     const isCaptionBreaks = formatStyle !== 'paragraphs';
 
     const schema: Schema = {
@@ -1409,13 +1917,15 @@ app.post('/api/edit-script', async (req: Request, res: Response) => {
         ? JSON.stringify(currentDeck.scriptBeats)
         : currentDeck.scriptLines.join('\n');
 
-    const updated = await generateStructuredJson<{
+    const updated = await generateStructuredWithProvider<{
       hook: string;
       scriptBeats: RawScriptBeat[];
       changeNote: string;
-    }>(
-      ai,
-      `Apply the creator's exact edit request to this TikTok script while keeping sharp spoken creator voice (Dylan Page / Rayan cadence — never stiff essay prose or "Tell me in the comments") and all verified facts.
+    }>({
+      aiProvider,
+      customModel,
+      defaultGeminiModel: PRIMARY_MODEL,
+      prompt: `Apply the creator's exact edit request to this TikTok script while keeping sharp spoken creator voice (Dylan Page / Rayan cadence — never stiff essay prose or "Tell me in the comments") and all verified facts.
 
 Current Hook:
 ${currentDeck.hook}
@@ -1435,10 +1945,9 @@ Creator's Edit Request:
 
 Update what the creator asked to change (tightening timestamps smoothly) and write a brief 1-sentence changeNote confirming what changed.`,
       schema,
-      CREATOR_VOICE_EXAMPLES,
-      undefined,
-      ThinkingLevel.MEDIUM
-    );
+      systemInstruction: CREATOR_VOICE_EXAMPLES,
+      thinkingLevel: ThinkingLevel.MEDIUM,
+    });
 
     const scriptBeats = (updated.scriptBeats || []).map((b) => ({
       timeRange: b.timeRange || '00:00',
@@ -1468,18 +1977,28 @@ Update what the creator asked to change (tightening timestamps smoothly) and wri
   }
 });
 
-// 5. Story Discovery Scout (2-Stage Search + Live Fact-Check & Freshness Gate)
+// 5. Story Discovery Scout (Zero-Credit Live RSS Pool + Satire/Date Filter + Single Lightweight Curation Pass)
 app.post('/api/scout-stories', async (req: Request, res: Response) => {
   try {
-    const { localRegion, localCount, globalCount, nicheTopic, nicheCount, selectedCategories } =
-      req.body as {
-        localRegion?: string;
-        localCount?: number;
-        globalCount?: number;
-        nicheTopic?: string;
-        nicheCount?: number;
-        selectedCategories?: string[];
-      };
+    const {
+      localRegion,
+      localCount,
+      globalCount,
+      nicheTopic,
+      nicheCount,
+      selectedCategories,
+      aiProvider,
+      customModel,
+    } = req.body as {
+      localRegion?: string;
+      localCount?: number;
+      globalCount?: number;
+      nicheTopic?: string;
+      nicheCount?: number;
+      selectedCategories?: string[];
+      aiProvider?: string;
+      customModel?: string;
+    };
 
     const today = getTodayContext();
     const region = localRegion?.trim() || 'Uganda';
@@ -1487,6 +2006,7 @@ app.post('/api/scout-stories', async (req: Request, res: Response) => {
     const gCount = Math.max(1, Math.min(8, Number(globalCount ?? 6)));
     const nTopic = nicheTopic?.trim() || 'Crazy But True & Real-Story Deep Dives';
     const nCount = Math.max(0, Math.min(6, Number(nicheCount ?? 4)));
+    const totalTarget = Math.min(14, lCount + gCount + nCount);
     const activeCats =
       Array.isArray(selectedCategories) && selectedCategories.length > 0
         ? selectedCategories
@@ -1501,8 +2021,15 @@ app.post('/api/scout-stories', async (req: Request, res: Response) => {
             'Big World Events',
           ];
 
-    const ai = getAiClient();
-    const stage1Schema: Schema = {
+    // Step 1 (0 AI credits): Pull real, timestamped, reputable RSS articles & strip satire/old items deterministically
+    const rssPool = await fetchLiveCredibleFeedPool(region, activeCats);
+    const feedMap = new Map(rssPool.items.map((item) => [item.feedId, item]));
+    const needSearchAssist =
+      rssPool.items.length < 6 ||
+      activeCats.includes('Crazy But True') ||
+      activeCats.includes('Real-Story Deep Dives');
+
+    const curateSchema: Schema = {
       type: Type.OBJECT,
       properties: {
         stories: {
@@ -1511,6 +2038,7 @@ app.post('/api/scout-stories', async (req: Request, res: Response) => {
             type: Type.OBJECT,
             properties: {
               id: { type: Type.STRING },
+              feedId: { type: Type.STRING },
               category: { type: Type.STRING },
               headline: { type: Type.STRING },
               summary: { type: Type.STRING },
@@ -1522,6 +2050,7 @@ app.post('/api/scout-stories', async (req: Request, res: Response) => {
             },
             required: [
               'id',
+              'feedId',
               'category',
               'headline',
               'summary',
@@ -1537,8 +2066,9 @@ app.post('/api/scout-stories', async (req: Request, res: Response) => {
       required: ['stories'],
     };
 
-    interface CandidateScoutStory {
+    interface CuratedStory {
       id: string;
+      feedId: string;
       category: string;
       headline: string;
       summary: string;
@@ -1549,209 +2079,153 @@ app.post('/api/scout-stories', async (req: Request, res: Response) => {
       url: string;
     }
 
-    const stage1 = await generateGroundedJsonSingleCall<{ stories: CandidateScoutStory[] }>(
-      ai,
-      `${today.directive}
+    const compactFeedList = rssPool.items.map((item) => ({
+      feedId: item.feedId,
+      outlet: item.outlet,
+      beatHint: item.beatHint,
+      publishedDate: item.publishedDate,
+      title: item.title,
+      summary: item.summary,
+      url: item.url,
+    }));
+
+    const curatePrompt = `${today.directive}
 ${SCOUT_METHODOLOGY_PROMPT}
 
-Use live Google Search right now to find 100% VERIFIED, REAL stories matching these targets:
-1. ${lCount} CURRENT stories (published within the last 14 days of ${today.isoDate}) local to ${region} / Africa.
-2. ${gCount} CURRENT global stories (published within the last 14 days of ${today.isoDate}) across the active news categories.
-3. ${nCount} stories focused on "${nTopic}" (for "Crazy But True" and "Real-Story Deep Dives", verified timeless/evergreen true stories are allowed, otherwise strictly last 14 days).
+Select up to ${totalTarget} scriptable stories across these allocations:
+- ~${lCount} local to ${region} / Africa
+- ~${gCount} global stories across active categories
+- ~${nCount} focused on "${nTopic}"
 
-PRIORITY CREATOR CATEGORIES TO COVER:
+ACTIVE CATEGORIES:
 ${activeCats.map((c) => `- ${c}`).join('\n')}
 
-STRICT ANTI-FAKE & RECENCY RULES:
-- NEVER include satirical memes, parody accounts, fake athlete contracts, clickbait TikTok rumors, or unverified gossip.
-- NEVER pad news categories with old 2023/2024/2025 stories! Include the REAL publishedDate for every single story.
-- Only cite real outlets/URLs found during your Google Search.
+VERIFIED LIVE RSS FEED POOL (0-hallucination real published articles already date-checked to the last 14 days):
+${JSON.stringify(compactFeedList)}
 
-Return ONLY a JSON object:
+STRICT GROUNDING RULES (SAVES CREDITS & PREVENTS FABRICATION):
+1. For ALL news categories, PICK DIRECTLY from the VERIFIED LIVE RSS FEED POOL above and set "feedId" to the exact matching feedId (e.g. "feed_12") and keep its exact url, verificationSource, and publishedDate. NEVER invent fake news headlines or alter URLs!
+2. ${
+      needSearchAssist
+        ? 'ONLY if you need 2-3 verified "Crazy But True" or "Real-Story Deep Dives" stories that are NOT in the feed pool, use Google Search with "feedId": "SEARCH" and cite ONLY real documented outlets/URLs (never satire or unverified rumors).'
+        : 'Pick strictly from the VERIFIED LIVE RSS FEED POOL above using exact feedIds.'
+    }
+3. For each picked story, write a sharp "strongestAngle" and "scrollStopperReason" without exaggerating or adding unverified facts.
+
+Return ONLY valid JSON:
 {
   "stories": [
     {
       "id": "story_1",
-      "category": "one of the active categories above",
-      "headline": "factual one-line headline",
-      "summary": "2-3 sentence summary with verified numbers, names, and exact date",
+      "feedId": "feed_1 or SEARCH",
+      "category": "one of the active categories",
+      "headline": "headline anchored to the real article",
+      "summary": "2-3 sentence factual summary with verified specifics",
       "strongestAngle": "the single strongest framing angle",
       "scrollStopperReason": "why this stops someone mid-scroll",
-      "verificationSource": "reputable outlet or verified record name",
-      "publishedDate": "e.g. Dec 11, 2026 or Evergreen (1998/documented)",
-      "url": "https://..."
+      "verificationSource": "exact outlet name",
+      "publishedDate": "exact date from feed or verified record",
+      "url": "exact article URL"
     }
   ]
-}`,
-      stage1Schema,
-      `${SCOUT_METHODOLOGY_PROMPT} ${today.directive}`,
-      false,
-      false,
-      undefined,
-      ThinkingLevel.MEDIUM
-    );
+}`;
 
-    const candidates = stage1.data.stories || [];
-    if (candidates.length === 0) {
-      res.json({
-        stories: [],
-        meta: {
-          rejectedCount: 0,
-          rejectedNotes: [],
-          verifiedAt: today.readable,
-          searchUsed: stage1.searchUsed,
-        },
+    let rawStories: CuratedStory[] = [];
+    let searchUsed = false;
+
+    if (needSearchAssist) {
+      const grounded = await generateGroundedWithProvider<{ stories: CuratedStory[] }>({
+        aiProvider: aiProvider || 'gemini-lite',
+        customModel,
+        defaultGeminiModel: LITE_FALLBACK_MODEL,
+        prompt: curatePrompt,
+        schema: curateSchema,
+        systemInstruction: `${SCOUT_METHODOLOGY_PROMPT} ${today.directive}`,
+        allowSearchFallback: false,
+        useUrlContext: false,
+        thinkingLevel: ThinkingLevel.LOW,
       });
-      return;
+      rawStories = grounded.data.stories || [];
+      searchUsed = grounded.searchUsed;
+    } else {
+      const structured = await generateStructuredWithProvider<{ stories: CuratedStory[] }>({
+        aiProvider: aiProvider || 'gemini-lite',
+        customModel,
+        defaultGeminiModel: LITE_FALLBACK_MODEL,
+        prompt: curatePrompt,
+        schema: curateSchema,
+        systemInstruction: `${SCOUT_METHODOLOGY_PROMPT} ${today.directive}`,
+        thinkingLevel: ThinkingLevel.LOW,
+      });
+      rawStories = structured.stories || [];
     }
 
-    // Stage 2: Dedicated Live Google Search Fact-Check & Freshness Gate
-    const auditSchema: Schema = {
-      type: Type.OBJECT,
-      properties: {
-        audits: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              id: { type: Type.STRING },
-              keep: { type: Type.BOOLEAN },
-              reasonIfRejected: { type: Type.STRING },
-              verifiedHeadline: { type: Type.STRING },
-              verifiedSummary: { type: Type.STRING },
-              publishedDate: { type: Type.STRING },
-              freshnessTag: { type: Type.STRING },
-              factCheckNote: { type: Type.STRING },
-              verifiedOutlet: { type: Type.STRING },
-              verifiedUrl: { type: Type.STRING },
-            },
-            required: [
-              'id',
-              'keep',
-              'reasonIfRejected',
-              'publishedDate',
-              'freshnessTag',
-              'factCheckNote',
-            ],
-          },
-        },
-      },
-      required: ['audits'],
-    };
+    // Deterministic server-side verification of every returned item against the real RSS map & satire blocklist
+    let rejectedCount = rssPool.blockedCount;
+    const rejectedNotes = [...rssPool.blockedNotes];
+    const verifiedStories = [];
 
-    const stage2 = await generateGroundedJsonSingleCall<{
-      audits: Array<{
-        id: string;
-        keep: boolean;
-        reasonIfRejected: string;
-        verifiedHeadline?: string;
-        verifiedSummary?: string;
-        publishedDate: string;
-        freshnessTag: string;
-        factCheckNote: string;
-        verifiedOutlet?: string;
-        verifiedUrl?: string;
-      }>;
-    }>(
-      ai,
-      `${today.directive}
-
-You are the Newsroom Fact-Check & Freshness Gate. Audit EVERY candidate story below using live Google Search BEFORE it is shown to the creator.
-
-CANDIDATE STORIES TO VERIFY:
-${JSON.stringify(
-  candidates.map((c) => ({
-    id: c.id,
-    category: c.category,
-    headline: c.headline,
-    summary: c.summary,
-    publishedDate: c.publishedDate,
-    verificationSource: c.verificationSource,
-    url: c.url,
-  }))
-)}
-
-AUDIT RULES (BE RUTHLESS):
-1. REJECT FABRICATION / SATIRE / HOAXES:
-   - Search each headline/claim on Google. If it is satirical, a parody tweet, an AI clickbait meme, or uncorroborated by reputable news outlets or documented historical records -> set "keep": false and explain why in "reasonIfRejected".
-2. REJECT OLD NEWS MASQUERADING AS CURRENT:
-   - Check the ACTUAL publication/event date.
-   - Unless category is "Crazy But True" or "Real-Story Deep Dives", if the story is OLDER than ~21 days before ${today.isoDate} (e.g., 2023, 2024, 2025, or earlier months of 2026) -> set "keep": false ("reasonIfRejected": "Outdated story from [date]").
-   - If category IS "Crazy But True" or "Real-Story Deep Dives", keep it ONLY if it is 100% true and documented, and set freshnessTag = "Evergreen (Non-News)".
-3. FIX SLIGHTLY EXAGGERATED DETAILS:
-   - If a real story has any slightly off date or number, supply "verifiedHeadline" and "verifiedSummary" with accurate facts, and set a crisp 1-sentence "factCheckNote".
-4. Set "freshnessTag" to one of: "Breaking / Recent" | "This Month" | "Evergreen (Non-News)".
-
-Return ONLY valid JSON:
-{
-  "audits": [
-    {
-      "id": "story_1",
-      "keep": true,
-      "reasonIfRejected": "",
-      "verifiedHeadline": "corrected or confirmed headline",
-      "verifiedSummary": "corrected or confirmed summary",
-      "publishedDate": "Dec 12, 2026",
-      "freshnessTag": "Breaking / Recent | This Month | Evergreen (Non-News)",
-      "factCheckNote": "Confirmed by Reuters & BBC on Dec 12, 2026",
-      "verifiedOutlet": "Reuters",
-      "verifiedUrl": "https://..."
-    }
-  ]
-}`,
-      auditSchema,
-      `You are a strict fact-checker. Drop ALL fake rumors, clickbait satire, and outdated news. Today is ${today.readable} (${today.isoDate}). Output JSON only.`,
-      false,
-      false,
-      undefined,
-      ThinkingLevel.MEDIUM
-    );
-
-    const auditMap = new Map((stage2.data.audits || []).map((a) => [a.id, a]));
-    const rejectedNotes: string[] = [];
-    const verifiedStories = candidates
-      .filter((c) => {
-        const audit = auditMap.get(c.id);
-        if (!audit) {
-          rejectedNotes.push(`Skipped unverified: ${c.headline}`);
-          return false;
-        }
-        if (!audit.keep) {
-          rejectedNotes.push(
-            `${audit.reasonIfRejected || 'Unverified/Outdated'}: ${c.headline}`
-          );
-          return false;
-        }
-        return true;
-      })
-      .map((c) => {
-        const audit = auditMap.get(c.id)!;
-        const tag =
-          audit.freshnessTag === 'Evergreen (Non-News)' ||
-          audit.freshnessTag === 'This Month' ||
-          audit.freshnessTag === 'Breaking / Recent'
-            ? audit.freshnessTag
-            : 'Breaking / Recent';
-        return {
-          ...c,
-          headline: audit.verifiedHeadline?.trim() || c.headline,
-          summary: audit.verifiedSummary?.trim() || c.summary,
-          publishedDate: audit.publishedDate || c.publishedDate,
-          freshnessTag: tag as 'Breaking / Recent' | 'This Month' | 'Evergreen (Non-News)',
+    for (const s of rawStories) {
+      const matchedFeed = s.feedId && s.feedId !== 'SEARCH' ? feedMap.get(s.feedId) : undefined;
+      if (matchedFeed) {
+        verifiedStories.push({
+          id: s.id || matchedFeed.feedId,
+          category: s.category,
+          headline: s.headline || matchedFeed.title,
+          summary: s.summary || matchedFeed.summary,
+          strongestAngle: s.strongestAngle,
+          scrollStopperReason: s.scrollStopperReason,
+          verificationSource: matchedFeed.outlet,
+          url: matchedFeed.url,
+          publishedDate: matchedFeed.publishedDate,
+          freshnessTag: (matchedFeed.isEvergreenSource
+            ? 'Evergreen (Non-News)'
+            : 'Breaking / Recent') as 'Breaking / Recent' | 'Evergreen (Non-News)',
           verificationStatus: 'verified' as const,
-          factCheckNote: audit.factCheckNote || 'Verified via Google Search',
-          verificationSource: audit.verifiedOutlet?.trim() || c.verificationSource,
-          url: audit.verifiedUrl?.trim() || c.url,
-        };
+          factCheckNote: `Direct RSS feed · ${matchedFeed.outlet} (${matchedFeed.publishedDate})`,
+        });
+        continue;
+      }
+
+      // Non-RSS item: validate against satire blocklist & require real URL
+      const satireMatch = extractSatireDomainMatch(`${s.url} ${s.verificationSource} ${s.headline}`);
+      const isNonNewsCategory =
+        s.category === 'Crazy But True' || s.category === 'Real-Story Deep Dives';
+
+      if (satireMatch || !s.url || !s.url.startsWith('http') || (!isNonNewsCategory && rssPool.items.length >= 6)) {
+        rejectedCount += 1;
+        if (rejectedNotes.length < 6) {
+          rejectedNotes.push(`Blocked ungrounded/non-feed item: ${s.headline}`);
+        }
+        continue;
+      }
+
+      verifiedStories.push({
+        id: s.id,
+        category: s.category,
+        headline: s.headline,
+        summary: s.summary,
+        strongestAngle: s.strongestAngle,
+        scrollStopperReason: s.scrollStopperReason,
+        verificationSource: s.verificationSource,
+        url: s.url,
+        publishedDate: s.publishedDate || 'Verified',
+        freshnessTag: (isNonNewsCategory
+          ? 'Evergreen (Non-News)'
+          : 'Breaking / Recent') as 'Breaking / Recent' | 'Evergreen (Non-News)',
+        verificationStatus: 'verified' as const,
+        factCheckNote: `Google Search verified · ${s.verificationSource}`,
       });
+    }
 
     res.json({
       stories: verifiedStories,
       meta: {
-        rejectedCount: candidates.length - verifiedStories.length,
+        rejectedCount,
         rejectedNotes: rejectedNotes.slice(0, 6),
         verifiedAt: today.readable,
-        searchUsed: stage1.searchUsed || stage2.searchUsed,
+        searchUsed: searchUsed || rssPool.items.length > 0,
+        rssPoolCount: rssPool.items.length,
       },
     });
   } catch (err) {
@@ -1760,17 +2234,335 @@ Return ONLY valid JSON:
   }
 });
 
-// Brain AI Provider capabilities (without exposing keys)
-app.get('/api/brain/providers', (_req: Request, res: Response) => {
-  res.json({
+function buildProviderAvailabilityPayload() {
+  return {
     hasGemini: Boolean(process.env.GEMINI_API_KEY),
     hasOpenRouter: Boolean(process.env.OPENROUTER_API_KEY),
+    hasOpenAI: Boolean(process.env.OPENAI_API_KEY),
+    hasAnthropic: Boolean(process.env.ANTHROPIC_API_KEY),
+    hasGroq: Boolean(process.env.GROQ_API_KEY),
+    tokscriptEnvSlots: getEnvTokscriptSlotCount(),
+    hasWebhookSecret: Boolean(process.env.WEBHOOK_SECRET),
+  };
+}
+
+// Brain & Studio AI Provider capabilities (without exposing keys)
+app.get('/api/brain/providers', (_req: Request, res: Response) => {
+  res.json(buildProviderAvailabilityPayload());
+});
+
+app.get('/api/integrations/status', (_req: Request, res: Response) => {
+  res.json(buildProviderAvailabilityPayload());
+});
+
+// TokScript MCP OAuth Multi-Account Pool & Engagement Extraction
+app.get('/api/tokscript/accounts', (req: Request, res: Response) => {
+  const sessionId = getOrCreateSessionId(req, res);
+  res.json({
+    accounts: listPublicSlots(sessionId),
+    mcpEndpoint: 'https://api.tokscript.com/mcp',
   });
+});
+
+app.get('/api/tokscript/oauth/url', async (req: Request, res: Response) => {
+  try {
+    const sessionId = getOrCreateSessionId(req, res);
+    const label = typeof req.query.label === 'string' ? req.query.label : undefined;
+    const { url, redirectUri } = await createTokscriptAuthUrl({
+      sessionId,
+      label,
+      req,
+      res,
+    });
+    res.json({ url, redirectUri });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Could not initiate TokScript browser OAuth.',
+    });
+  }
+});
+
+const handleTokscriptCallback = async (req: Request, res: Response) => {
+  const result = await completeTokscriptOAuthCallback({
+    code: typeof req.query.code === 'string' ? req.query.code : undefined,
+    state: typeof req.query.state === 'string' ? req.query.state : undefined,
+    error: typeof req.query.error === 'string' ? req.query.error : undefined,
+    req,
+    res,
+  });
+  res
+    .status(result.ok ? 200 : 400)
+    .type('html')
+    .send(renderTokscriptCallbackHtml(result.ok, result.error));
+};
+
+app.get('/api/tokscript/oauth/callback', handleTokscriptCallback);
+app.get('/api/tokscript/oauth/callback/', handleTokscriptCallback);
+
+app.delete('/api/tokscript/accounts/:slotId', (req: Request, res: Response) => {
+  if (!isAllowedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin.' });
+    return;
+  }
+  const sessionId = getOrCreateSessionId(req, res);
+  const removed = removeSessionSlot(sessionId, req.params.slotId);
+  if (!removed) {
+    res.status(404).json({ error: 'Account slot not found (env-configured slots stay in .env).' });
+    return;
+  }
+  res.json({ accounts: listPublicSlots(sessionId) });
+});
+
+app.post('/api/tokscript/tools', async (req: Request, res: Response) => {
+  if (!isAllowedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin.' });
+    return;
+  }
+  try {
+    const sessionId = getOrCreateSessionId(req, res);
+    const { result, slotLabel, poolSize } = await callTokscriptWithFailover(
+      sessionId,
+      'tools/list',
+      {}
+    );
+    const rawTools = (result as { tools?: Array<{ name?: string; description?: string }> })?.tools || [];
+    res.json({
+      tools: rawTools.map((t) => ({
+        name: t.name || 'tool',
+        description: t.description || '',
+      })),
+      slotLabel,
+      poolSize,
+      accounts: listPublicSlots(sessionId),
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to list TokScript MCP tools.',
+    });
+  }
+});
+
+app.post('/api/tokscript/inspect', async (req: Request, res: Response) => {
+  if (!isAllowedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin.' });
+    return;
+  }
+  try {
+    const sessionId = getOrCreateSessionId(req, res);
+    const { queryOrUrls, platformHint, aiProvider, customModel } = req.body as {
+      queryOrUrls?: string;
+      platformHint?: 'auto' | 'tiktok' | 'instagram' | 'youtube';
+      aiProvider?: string;
+      customModel?: string;
+    };
+
+    if (!queryOrUrls?.trim()) {
+      res.status(400).json({ error: 'Enter a TikTok/Instagram/YouTube URL, batch URLs, or @handle.' });
+      return;
+    }
+
+    const slots = listPublicSlots(sessionId);
+    if (slots.length > 0) {
+      const mcpRes = await inspectViaTokscriptMcp({
+        sessionId,
+        queryOrUrls: queryOrUrls.trim(),
+        platformHint: platformHint || 'auto',
+      });
+      res.json({
+        viaTokscriptMcp: true,
+        ...mcpRes,
+        accounts: listPublicSlots(sessionId),
+      });
+      return;
+    }
+
+    // Graceful public preview fallback using oEmbed + live web search when no TokScript account is connected yet
+    const urls = queryOrUrls.match(/https?:\/\/[^\s]+/gi) || [];
+    const oembeds = await Promise.all(urls.slice(0, 5).map((u) => fetchPublicOembedMetadata(u)));
+    const today = getTodayContext();
+    const previewSchema: Schema = {
+      type: Type.OBJECT,
+      properties: {
+        items: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              url: { type: Type.STRING },
+              platform: { type: Type.STRING },
+              creator: { type: Type.STRING },
+              title: { type: Type.STRING },
+              transcript: { type: Type.STRING },
+              views: { type: Type.NUMBER },
+              likes: { type: Type.NUMBER },
+              comments: { type: Type.NUMBER },
+              shares: { type: Type.NUMBER },
+            },
+            required: ['platform', 'creator', 'title', 'transcript'],
+          },
+        },
+      },
+      required: ['items'],
+    };
+
+    const preview = await generateGroundedWithProvider<{
+      items: Array<{
+        url?: string;
+        platform: string;
+        creator: string;
+        title: string;
+        transcript: string;
+        views?: number;
+        likes?: number;
+        comments?: number;
+        shares?: number;
+      }>;
+    }>({
+      aiProvider: aiProvider || 'gemini-lite',
+      customModel,
+      defaultGeminiModel: LITE_FALLBACK_MODEL,
+      prompt: `${today.directive}
+Search publicly available pages, captions, and news reporting for this creator or short-form video link(s):
+Input: ${queryOrUrls.trim()}
+Platform Hint: ${platformHint || 'auto'}
+Public oEmbed metadata: ${JSON.stringify(oembeds)}
+
+Summarize up to 4 real videos/topics found for this creator or URL, including reported engagement metrics ONLY if explicitly found in search results (otherwise omit or set 0 — never fabricate numbers).`,
+      schema: previewSchema,
+      systemInstruction: 'Return factual JSON summarizing public video/creator info without inventing metrics.',
+      thinkingLevel: ThinkingLevel.LOW,
+    });
+
+    res.json({
+      viaTokscriptMcp: false,
+      slotLabel: 'Public Web Preview (Connect TokScript MCP for full transcripts & exact engagement)',
+      poolSize: 0,
+      accounts: [],
+      items: (preview.data.items || []).map((item, idx) => ({
+        id: `preview_${Date.now()}_${idx}`,
+        url: item.url || oembeds[idx]?.url || urls[idx] || '',
+        platform: item.platform || oembeds[idx]?.platform || 'TikTok',
+        creator: item.creator || oembeds[idx]?.author || queryOrUrls.trim(),
+        title: item.title || oembeds[idx]?.title || 'Public Video Preview',
+        transcript: item.transcript,
+        metrics: {
+          views: item.views ?? null,
+          likes: item.likes ?? null,
+          comments: item.comments ?? null,
+          shares: item.shares ?? null,
+          bookmarks: null,
+          engagementRate: null,
+        },
+        slotLabel: 'Public Preview',
+      })),
+    });
+  } catch (err) {
+    const { status, message } = formatErrorMessage(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+// Incoming & Outgoing Webhooks (Automations / TokScript / Zapier / n8n / Make)
+app.get('/api/webhooks/inbound', (_req: Request, res: Response) => {
+  res.json({ items: listInboundWebhookItems() });
+});
+
+app.post('/api/webhooks/inbound', (req: Request, res: Response) => {
+  const configuredSecret = process.env.WEBHOOK_SECRET?.trim();
+  const providedSecret =
+    String(req.headers['x-webhook-secret'] || '').trim() ||
+    String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+
+  if (!isAllowedRequestOrigin(req)) {
+    if (!configuredSecret) {
+      res.status(401).json({
+        error: 'Set WEBHOOK_SECRET in Secrets / .env before sending external webhook calls.',
+      });
+      return;
+    }
+    const a = Buffer.from(configuredSecret, 'utf8');
+    const b = Buffer.from(providedSecret, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      res.status(401).json({ error: 'Invalid or missing x-webhook-secret.' });
+      return;
+    }
+  }
+
+  const body = (req.body || {}) as Record<string, unknown>;
+  const headline = String(
+    body.headline || body.title || body.topic || body.text || 'Incoming Webhook Story'
+  ).slice(0, 180);
+  const url = String(body.url || body.videoUrl || body.link || '').slice(0, 500);
+  const source = String(body.source || body.platform || 'Webhook').slice(0, 60);
+  const notes = String(
+    body.notes || body.summary || body.transcript || body.description || ''
+  ).slice(0, 2000);
+
+  const saved = addInboundWebhookItem({
+    source,
+    headline,
+    url,
+    notes,
+    payloadPreview: JSON.stringify(body).slice(0, 400),
+  });
+  res.status(201).json({ item: saved, items: listInboundWebhookItems() });
+});
+
+app.delete('/api/webhooks/inbound/:id', (req: Request, res: Response) => {
+  if (!isAllowedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin.' });
+    return;
+  }
+  deleteInboundWebhookItem(req.params.id);
+  res.json({ items: listInboundWebhookItems() });
+});
+
+app.post('/api/webhooks/dispatch', async (req: Request, res: Response) => {
+  if (!isAllowedRequestOrigin(req)) {
+    res.status(403).json({ error: 'Forbidden origin.' });
+    return;
+  }
+  try {
+    const { targetUrl, event, payload } = req.body as {
+      targetUrl?: string;
+      event?: string;
+      payload?: unknown;
+    };
+    if (!targetUrl?.trim()) {
+      res.status(400).json({ error: 'Provide an https:// destination webhook URL.' });
+      return;
+    }
+    const safeUrl = await assertSafeOutboundWebhookUrl(targetUrl);
+    const outRes = await fetch(safeUrl.toString(), {
+      method: 'POST',
+      redirect: 'error',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'GaliNewsStudio-Webhook/1.0',
+      },
+      body: JSON.stringify({
+        event: event || 'studio.export',
+        sentAt: new Date().toISOString(),
+        data: payload,
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!outRes.ok) {
+      const txt = await outRes.text();
+      throw new Error(`Destination webhook responded ${outRes.status}: ${txt.slice(0, 200)}`);
+    }
+    res.json({ ok: true, status: outRes.status });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Failed to dispatch outgoing webhook.',
+    });
+  }
 });
 
 // 6. Creator Brain — Ingest Creator Handle Search, Batch Video Links, or Transcripts
 app.post('/api/brain/ingest', async (req: Request, res: Response) => {
   try {
+    const sessionId = getOrCreateSessionId(req, res);
     const { mode, queryOrInput, aiProvider, customModel } = req.body as {
       mode?: 'creator-search' | 'batch-links' | 'transcripts';
       queryOrInput?: string;
@@ -1791,6 +2583,27 @@ app.post('/api/brain/ingest', async (req: Request, res: Response) => {
     const oembedResults = await Promise.all(
       urlMatches.slice(0, 10).map((u) => fetchPublicOembedMetadata(u))
     );
+
+    // If TokScript MCP accounts are connected, pull real transcripts & engagement metrics (auto-rotating across pool)
+    let tokscriptDataSummary = '';
+    if (inputMode !== 'transcripts' && listPublicSlots(sessionId).length > 0) {
+      try {
+        const mcpInspect = await inspectViaTokscriptMcp({
+          sessionId,
+          queryOrUrls: queryOrInput.trim(),
+          platformHint: 'auto',
+        });
+        if (mcpInspect.items.length > 0) {
+          tokscriptDataSummary = `\nTOKSCRIPT MCP LIVE ENGAGEMENT & TRANSCRIPTS (pulled via ${mcpInspect.slotLabel}):\n${JSON.stringify(
+            mcpInspect.items.slice(0, 8),
+            null,
+            2
+          )}\n`;
+        }
+      } catch {
+        // Non-fatal: continue with oEmbed + web search if all TokScript slots are temporarily exhausted
+      }
+    }
 
     const schema: Schema = {
       type: Type.OBJECT,
@@ -1832,8 +2645,8 @@ app.post('/api/brain/ingest', async (req: Request, res: Response) => {
     const promptByMode =
       inputMode === 'creator-search'
         ? `${today.directive}
-Search TikTok, YouTube Shorts, and the web for creator "${queryOrInput.trim()}" (find their profile, recent viral news videos, links, captions, hooks, and transcripts/summaries).
-Extract up to 5 real videos/scripts from this creator and synthesize 2-3 concrete Creator Brain instincts about HOW they hook viewers, layer consequences, contrast facts, and close videos.`
+Search TikTok, YouTube Shorts, and the web for creator "${queryOrInput.trim()}" (find their profile, recent viral news videos, links, captions, hooks, engagement stats, and transcripts/summaries).${tokscriptDataSummary}
+Extract up to 5 real videos/scripts from this creator and synthesize 2-3 concrete Creator Brain instincts about HOW they hook viewers, layer consequences, contrast facts, and close videos (referencing real views/likes/engagement if present).`
         : inputMode === 'batch-links'
         ? `${today.directive}
 Analyze these video links and metadata for a TikTok news creator's Brain:
@@ -1841,9 +2654,9 @@ Raw Input:
 ${queryOrInput}
 
 Fetched Public oEmbed Metadata:
-${JSON.stringify(oembedResults)}
+${JSON.stringify(oembedResults)}${tokscriptDataSummary}
 
-Use search/URL context to inspect each video's caption, spoken hook, story structure, and creator style, then synthesize 2-3 new Creator Brain instincts.`
+Use search/URL context and the live TokScript transcripts/engagement stats above to inspect each video's caption, spoken hook, story structure, and creator style, then synthesize 2-3 new Creator Brain instincts.`
         : `Dissect these creator transcripts/scripts in depth and extract 2-4 reusable storytelling instincts (NOT rigid rules—actual voice/rhythm/contrast instincts):
 ${queryOrInput}`;
 

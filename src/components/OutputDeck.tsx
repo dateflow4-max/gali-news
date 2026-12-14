@@ -40,6 +40,8 @@ interface OutputDeckProps {
   isVoiceSupported: boolean;
   onToggleEditVoice: (onTranscript: (text: string) => void) => void;
   toneCoach: ToneCoachController;
+  onPushToWebhook?: () => void;
+  isPushingWebhook?: boolean;
 }
 
 type OutputTab = 'script' | 'social' | 'assets';
@@ -108,6 +110,8 @@ export function OutputDeck({
   isVoiceSupported,
   onToggleEditVoice,
   toneCoach,
+  onPushToWebhook,
+  isPushingWebhook,
 }: OutputDeckProps) {
   const [activeTab, setActiveTab] = useState<OutputTab>('script');
   const [scriptView, setScriptView] = useState<ScriptViewMode>('timeline');
@@ -253,6 +257,21 @@ export function OutputDeck({
               <Bookmark className="w-3.5 h-3.5" />
               {isSaved ? 'Saved' : 'Save'}
             </button>
+            {onPushToWebhook && (
+              <button
+                type="button"
+                onClick={onPushToWebhook}
+                disabled={isPushingWebhook}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#0E0F12] border border-white/10 text-zinc-200 hover:border-amber-400/50 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                {isPushingWebhook ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Send className="w-3.5 h-3.5 text-amber-400" />
+                )}
+                {isPushingWebhook ? 'Sending...' : 'Webhook'}
+              </button>
+            )}
             <button
               type="button"
               onClick={copyAllEverything}

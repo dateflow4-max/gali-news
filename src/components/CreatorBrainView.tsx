@@ -24,7 +24,9 @@ import type {
   BrainJournalEntry,
   BrainMemoryNode,
   IngestedVideoItem,
+  ProviderAvailability,
 } from '../types/studio';
+import { ModelSelector } from './ModelSelector';
 
 interface CreatorBrainViewProps {
   memories: BrainMemoryNode[];
@@ -36,7 +38,7 @@ interface CreatorBrainViewProps {
   onChangeAiProvider: (provider: BrainAiProvider) => void;
   customModel: string;
   onChangeCustomModel: (model: string) => void;
-  providerAvailability: { hasGemini: boolean; hasOpenRouter: boolean };
+  providerAvailability: ProviderAvailability;
   isLearningCycle: boolean;
   jobs: BrainIngestJob[];
   error: string | null;
@@ -219,45 +221,15 @@ export function CreatorBrainView({
         </div>
 
         {/* AI / API Engine Selector for Learning Cycles & Ingestion */}
-        <div className="pt-4 border-t border-white/8 flex flex-wrap items-end gap-3">
-          <label className="space-y-1 flex-1 min-w-[240px]">
-            <span className="block text-xs font-medium text-zinc-300">
-              Brain AI / API Engine (for Cycles &amp; Ingestion)
-            </span>
-            <select
-              value={aiProvider}
-              onChange={(e) => onChangeAiProvider(e.target.value as BrainAiProvider)}
-              className="w-full bg-[#0E0F12] border border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-amber-400/70 cursor-pointer"
-            >
-              <option value="gemini-lite">
-                Gemini Flash Lite (Low token cost · Live Web Search){providerAvailability.hasGemini ? '' : ' — No key'}
-              </option>
-              <option value="gemini-primary">
-                Gemini Primary (Deepest synthesis · Live Web Search){providerAvailability.hasGemini ? '' : ' — No key'}
-              </option>
-              <option value="openrouter-deepseek">
-                OpenRouter · DeepSeek Chat (Saves Gemini tokens){providerAvailability.hasOpenRouter ? '' : ' — Needs OPENROUTER_API_KEY'}
-              </option>
-              <option value="openrouter-custom">
-                OpenRouter · Custom Model ID (Any OpenRouter model){providerAvailability.hasOpenRouter ? '' : ' — Needs OPENROUTER_API_KEY'}
-              </option>
-            </select>
-          </label>
-
-          {aiProvider === 'openrouter-custom' && (
-            <label className="space-y-1 flex-1 min-w-[240px]">
-              <span className="block text-xs font-medium text-zinc-300">
-                OpenRouter Model Slug
-              </span>
-              <input
-                type="text"
-                value={customModel}
-                onChange={(e) => onChangeCustomModel(e.target.value)}
-                placeholder="e.g. meta-llama/llama-3.3-70b-instruct:free or openai/gpt-4o-mini"
-                className="w-full font-mono bg-[#0E0F12] border border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/70"
-              />
-            </label>
-          )}
+        <div className="pt-4 border-t border-white/8">
+          <ModelSelector
+            label="Brain AI / API Engine (for Cycles & Ingestion)"
+            provider={aiProvider}
+            onChangeProvider={onChangeAiProvider}
+            customModel={customModel}
+            onChangeCustomModel={onChangeCustomModel}
+            providerAvailability={providerAvailability}
+          />
         </div>
       </section>
 
