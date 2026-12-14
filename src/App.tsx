@@ -32,9 +32,11 @@ import type {
   ResearchBriefing,
   SavedScript,
   SavedScoutStory,
+  ScoutBatchMeta,
   ScoutStory,
   ScriptModeId,
   ScriptVibeId,
+  VerificationReport,
   WorkflowMode,
   WorkspaceSection,
 } from './types/studio';
@@ -137,6 +139,8 @@ export default function App() {
   const [isLoadingHooks, setIsLoadingHooks] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [studioError, setStudioError] = useState<string | null>(null);
+  const [quickVerification, setQuickVerification] = useState<VerificationReport | null>(null);
+  const [isVerifyingStory, setIsVerifyingStory] = useState(false);
 
   // Saved library + Scout state
   const [savedScripts, setSavedScripts] = useState<SavedScript[]>(() =>
@@ -149,7 +153,9 @@ export default function App() {
   const [isTeleprompterOpen, setIsTeleprompterOpen] = useState(false);
 
   const [scoutStories, setScoutStories] = useState<ScoutStory[]>([]);
+  const [scoutMeta, setScoutMeta] = useState<ScoutBatchMeta | null>(null);
   const [isScouting, setIsScouting] = useState(false);
+  const [verifyingScoutId, setVerifyingScoutId] = useState<string | null>(null);
   const [scoutError, setScoutError] = useState<string | null>(null);
 
   // Creator Brain state
@@ -778,6 +784,7 @@ export default function App() {
   const handleNewStory = () => {
     voice.stopListening();
     setStoryInput('');
+    setQuickVerification(null);
     setBriefing(null);
     setAnswers({});
     setSelectedAngle('');
@@ -790,6 +797,28 @@ export default function App() {
     setStudioError(null);
     setActiveSection('studio');
     setMobileTab('editor');
+  };
+
+  const handleVerifyStudioStory = async () => {
+    if (!storyInput.trim() || isVerifyingStory) return;
+    setStudioError(null);
+    setIsVerifyingStory(true);
+    const allowNonNews =
+      selectedMode.includes('story-discovery') || selectedMode.includes('world-gone-wild');
+    try {
+      const res = await fetch('/api/verify-story', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ storyInput, allowNonNews }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Fact-check request failed.');
+      setQuickVerification(data as VerificationReport);
+    } catch (err) {
+      setStudioError(err instanceof Error ? err.message : 'Fact-check request failed.');
+    } finally {
+      setIsVerifyingStory(false);
+    }
   };
 
   // Mode label helper defined above toneCoach
@@ -1088,6 +1117,7 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Story scouting failed.');
       setScoutStories(data.stories || []);
+      setScoutMeta((data.meta as ScoutBatchMeta) || null);
     } catch (err) {
       setScoutError(err instanceof Error ? err.message : 'Story scouting failed.');
     } finally {
@@ -1095,9 +1125,55 @@ export default function App() {
     }
   };
 
+  const handleVerifyScoutStory = async (story: ScoutStory) => {
+    if (verifyingScoutId) return;
+    setScoutError(null);
+    setVerifyingScoutId(story.id);
+    const allowNonNews =
+      story.category === 'Crazy But True' || story.category === 'Real-Story Deep Dives';
+    try {
+      const res = await fetch('/api/verify-story', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          storyInput: `${story.headline}\n${story.summary}\nReported source: ${story.verificationSource}`,
+          allowNonNews,
+        }),
+      });
+      const data = (await res.json()) as VerificationReport & { error?: string };
+      if (!res.ok) throw new Error(data.error || 'Verification failed.');
+
+      const applyPatch = (s: ScoutStory): ScoutStory =>
+        s.id !== story.id
+          ? s
+          : {
+              ...s,
+              publishedDate: data.publishedDate || s.publishedDate,
+              verificationStatus: data.verdict,
+              factCheckNote: `${data.confidenceLabel}: ${data.summary}`,
+              freshnessTag: allowNonNews
+                ? 'Evergreen (Non-News)'
+                : data.isRecentNews
+                  ? 'Breaking / Recent'
+                  : 'This Month',
+              url: data.sources?.[0]?.url || s.url,
+            };
+
+      setScoutStories((prev) => prev.map(applyPatch));
+      setSavedScoutStories((prev) =>
+        prev.map((item) => ({ ...item, story: applyPatch(item.story) }))
+      );
+    } catch (err) {
+      setScoutError(err instanceof Error ? err.message : 'Could not verify story.');
+    } finally {
+      setVerifyingScoutId(null);
+    }
+  };
+
   const handleLoadScoutStory = (story: ScoutStory) => {
     const combined = `${story.headline}\n\n${story.summary}\nAngle: ${story.strongestAngle}\nSource: ${story.verificationSource} (${story.url})`;
     setStoryInput(combined);
+    setQuickVerification(null);
     setBriefing(null);
     setHooks([]);
     setDeck(null);
@@ -1175,7 +1251,10 @@ export default function App() {
               >
                 <ConfiguratorColumn
                   storyInput={storyInput}
-                  onChangeStoryInput={setStoryInput}
+                  onChangeStoryInput={(val) => {
+                    setStoryInput(val);
+                    setQuickVerification(null);
+                  }}
                   workflowMode={workflowMode}
                   onChangeWorkflowMode={setWorkflowMode}
                   durationMode={durationMode}
@@ -1192,6 +1271,9 @@ export default function App() {
                   formatStyle={formatStyle}
                   onChangeFormatStyle={setFormatStyle}
                   onPrimaryAction={handlePrimaryGenerate}
+                  onVerifyStory={handleVerifyStudioStory}
+                  isVerifying={isVerifyingStory}
+                  quickVerification={quickVerification}
                   isLoading={isLoading}
                   isVoiceActive={voice.activeFieldId === 'story-input'}
                   isVoiceSupported={voice.isSupported}
@@ -1297,13 +1379,16 @@ export default function App() {
         {activeSection === 'scout' && (
           <StoryScoutView
             stories={scoutStories}
+            scoutMeta={scoutMeta}
             savedScoutStories={savedScoutStories}
             isLoading={isScouting}
+            verifyingStoryId={verifyingScoutId}
             error={scoutError}
             onRunScout={handleRunScout}
             onLoadStoryIntoStudio={handleLoadScoutStory}
             onSaveScoutStory={handleSaveScoutStory}
             onDeleteSavedScoutStory={handleDeleteSavedScoutStory}
+            onVerifyScoutStory={handleVerifyScoutStory}
           />
         )}
 

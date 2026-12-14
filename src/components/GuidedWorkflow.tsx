@@ -1,5 +1,17 @@
-import { ArrowRight, Check, ExternalLink, Mic, MicOff, PenLine } from 'lucide-react';
+import {
+  ArrowRight,
+  Check,
+  ExternalLink,
+  Loader2,
+  Mic,
+  MicOff,
+  Pause,
+  PenLine,
+  Volume2,
+} from 'lucide-react';
+import { type BriefingAudioSection, useBriefingReader } from '../hooks/useBriefingReader';
 import type { AudienceTarget, HookOption, ResearchBriefing } from '../types/studio';
+import { VerificationBanner } from './VerificationBanner';
 
 interface GuidedWorkflowProps {
   briefing: ResearchBriefing;
@@ -49,6 +61,37 @@ export function GuidedWorkflow({
   onResetGuided,
 }: GuidedWorkflowProps) {
   const hasHooks = hooks.length > 0;
+  const reader = useBriefingReader(`${briefing.headline}::${briefing.researchedAt || ''}`);
+
+  const renderListenButton = (
+    section: BriefingAudioSection,
+    label: string,
+    text: string
+  ) => {
+    const isThisLoading = reader.loadingSection === section;
+    const isThisPlaying = reader.activeSection === section && reader.isPlaying;
+    return (
+      <button
+        type="button"
+        onClick={() => reader.toggleSection(section, text)}
+        disabled={isThisLoading}
+        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+          isThisPlaying
+            ? 'bg-amber-400/15 border-amber-400/50 text-amber-200'
+            : 'bg-[#0E0F12] border-white/10 text-zinc-300 hover:border-amber-400/45 hover:text-amber-200'
+        }`}
+      >
+        {isThisLoading ? (
+          <Loader2 className="w-3 h-3 animate-spin" />
+        ) : isThisPlaying ? (
+          <Pause className="w-3 h-3" />
+        ) : (
+          <Volume2 className="w-3 h-3" />
+        )}
+        <span>{isThisLoading ? 'Loading...' : isThisPlaying ? 'Pause' : label}</span>
+      </button>
+    );
+  };
 
   return (
     <div className="bg-[#16181D] border border-white/8 rounded-xl p-5 sm:p-6 space-y-6">
@@ -76,16 +119,37 @@ export function GuidedWorkflow({
         </button>
       </div>
 
+      {/* Fact-Check & Freshness Gate */}
+      {briefing.verification && (
+        <VerificationBanner verification={briefing.verification} />
+      )}
+
       {/* Live Research Summary */}
       <div className="space-y-4">
         <div>
-          <h3 className="text-xs font-semibold text-zinc-300 mb-1.5">Verified Research Summary</h3>
+          <div className="flex items-center justify-between gap-2 mb-1.5">
+            <h3 className="text-xs font-semibold text-zinc-300">Verified Research Summary</h3>
+            {renderListenButton(
+              'summary',
+              'Listen to Summary',
+              `${briefing.headline}. ${briefing.summary}`
+            )}
+          </div>
           <p className="text-sm text-zinc-300 leading-relaxed">{briefing.summary}</p>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5 pt-2">
           <div>
-            <h4 className="text-xs font-semibold text-zinc-300 mb-2">Key Facts & Consequences</h4>
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <h4 className="text-xs font-semibold text-zinc-300">Key Facts &amp; Consequences</h4>
+              {renderListenButton(
+                'facts',
+                'Read Facts',
+                `Key facts and consequences. ${briefing.keyFacts
+                  .map((fact, idx) => `Fact ${idx + 1}: ${fact}`)
+                  .join('. ')}`
+              )}
+            </div>
             <ul className="space-y-1.5 text-xs text-zinc-400 leading-relaxed">
               {briefing.keyFacts.map((fact, idx) => (
                 <li key={idx} className="flex gap-2">
@@ -97,7 +161,14 @@ export function GuidedWorkflow({
           </div>
 
           <div>
-            <h4 className="text-xs font-semibold text-zinc-300 mb-2">What People Are Saying Online</h4>
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <h4 className="text-xs font-semibold text-zinc-300">What People Are Saying Online</h4>
+              {renderListenButton(
+                'reactions',
+                'Read Reactions',
+                `What people are saying online. ${briefing.onlineReactions.join('. ')}`
+              )}
+            </div>
             <ul className="space-y-1.5 text-xs text-zinc-400 leading-relaxed">
               {briefing.onlineReactions.map((item, idx) => (
                 <li key={idx} className="flex gap-2">

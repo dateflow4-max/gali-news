@@ -20,6 +20,7 @@ import {
 import type { useToneCoach } from '../hooks/useToneCoach';
 import type { EditMessage, ProductionDeck, ScriptBeat } from '../types/studio';
 import { ToneTunerBar } from './ToneTunerBar';
+import { VerificationBanner } from './VerificationBanner';
 
 type ToneCoachController = ReturnType<typeof useToneCoach>;
 
@@ -266,6 +267,10 @@ export function OutputDeck({
             </button>
           </div>
         </div>
+
+        {deck.verification && (
+          <VerificationBanner verification={deck.verification} />
+        )}
 
         {/* Output Navigation Tabs */}
         <div className="flex items-center gap-1 p-1 bg-[#0E0F12] border border-white/6 rounded-lg overflow-x-auto">

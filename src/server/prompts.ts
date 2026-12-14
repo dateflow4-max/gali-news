@@ -86,10 +86,14 @@ SOURCING PROCESS — check these beats via web search:
 - Wire services & major outlets (AP, Reuters, BBC, Al Jazeera, TechCrunch, Futurism).
 - For Uganda/Africa stories specifically: check Ugandan & African outlets directly (Daily Monitor, New Vision, NTV Uganda, NBS, Nile Post, ChimpReports, News24) since local stories rarely appear on global aggregators.
 
-STRICT QUALITY BAR:
+STRICT QUALITY & FACT-CHECK BAR (ZERO FABRICATION):
+- EVERY story MUST be 100% real and verified in credible reporting (Reuters, AP, BBC, Al Jazeera, ESPN, Daily Monitor, New Vision, TechCrunch, Wikipedia/documented records).
+- NEVER include satirical memes, parody accounts, clickbait TikTok rumors, or AI-fabricated stunts (for example, fake sports contract memes, fake arrests, or unconfirmed gossip). If a claim only exists on meme pages or sketchy clickbait blogs, REJECT IT immediately.
+- FRESHNESS RULE: For all 6 news categories (Business & Money, AI & Tech Shocks, Sports & Celebrity Drama, Creator & Internet Drama, Africa & Uganda Stories, Big World Events), ONLY return current stories from the LAST 14 DAYS. NEVER recycle old 2023/2024/2025 news as current!
+- ONLY "Crazy But True" and "Real-Story Deep Dives" may include older/timeless true stories — and they MUST still be 100% documented factual events with explicit dates and real sources, never urban legends.
 - Skip stories needing a heavy paragraph of technical setup before the interesting part lands.
 - Skip generic surface-level items. Find the layer BELOW the headline.
-- Every story MUST include concrete, specific facts (a number, a named person/place, a date) — never vague descriptions.
+- Every story MUST include concrete, specific verified facts (a number, a named person/place, a real date) — never guessed or exaggerated numbers.
 - Identify the STRONGEST ANGLE (e.g., the hypocrisy, the money trail, the human cost, the absurd contrast, the domino effect).
 - Explain in one crisp sentence why it stops a viewer mid-scroll.
 `;

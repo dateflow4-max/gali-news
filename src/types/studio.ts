@@ -43,6 +43,25 @@ export interface InterviewQuestion {
   placeholder: string;
 }
 
+export type VerificationVerdict =
+  | 'verified'
+  | 'mixed'
+  | 'false-or-satire'
+  | 'outdated'
+  | 'unverified';
+
+export interface VerificationReport {
+  verdict: VerificationVerdict;
+  confidenceLabel: string;
+  publishedDate: string;
+  isRecentNews: boolean;
+  summary: string;
+  realFactsCorrection?: string;
+  checkedAt: string;
+  searchUsed: boolean;
+  sources: GroundingSource[];
+}
+
 export interface ResearchBriefing {
   headline: string;
   summary: string;
@@ -53,6 +72,7 @@ export interface ResearchBriefing {
   sources: GroundingSource[];
   searchUsed?: boolean;
   researchedAt?: string;
+  verification?: VerificationReport;
 }
 
 export interface HookOption {
@@ -114,6 +134,7 @@ export interface ProductionDeck {
   editingAssets: EditingAssetItem[];
   footageSearchLinks?: Array<{ platform: string; label: string; url: string }>;
   searchUsed?: boolean;
+  verification?: VerificationReport;
   createdAt: string;
 }
 
@@ -143,6 +164,17 @@ export interface ScoutStory {
   scrollStopperReason: string;
   verificationSource: string;
   url: string;
+  publishedDate?: string;
+  freshnessTag?: 'Breaking / Recent' | 'This Month' | 'Evergreen (Non-News)';
+  verificationStatus?: VerificationVerdict;
+  factCheckNote?: string;
+}
+
+export interface ScoutBatchMeta {
+  rejectedCount: number;
+  rejectedNotes: string[];
+  verifiedAt: string;
+  searchUsed: boolean;
 }
 
 export interface SavedScoutStory {

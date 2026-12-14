@@ -1,12 +1,14 @@
-import { Mic, MicOff, Sparkles, Zap } from 'lucide-react';
+import { Loader2, Mic, MicOff, ShieldCheck, Sparkles, Zap } from 'lucide-react';
 import { SCRIPT_MODES, SCRIPT_VIBES, STARTER_STORIES } from '../data/studioConfig';
 import type {
   AudienceTarget,
   FormatStyle,
   ScriptModeId,
   ScriptVibeId,
+  VerificationReport,
   WorkflowMode,
 } from '../types/studio';
+import { VerificationBanner } from './VerificationBanner';
 
 interface ConfiguratorColumnProps {
   storyInput: string;
@@ -27,6 +29,9 @@ interface ConfiguratorColumnProps {
   formatStyle: FormatStyle;
   onChangeFormatStyle: (fmt: FormatStyle) => void;
   onPrimaryAction: () => void;
+  onVerifyStory: () => void;
+  isVerifying: boolean;
+  quickVerification: VerificationReport | null;
   isLoading: boolean;
   isVoiceActive: boolean;
   isVoiceSupported: boolean;
@@ -52,6 +57,9 @@ export function ConfiguratorColumn({
   formatStyle,
   onChangeFormatStyle,
   onPrimaryAction,
+  onVerifyStory,
+  isVerifying,
+  quickVerification,
   isLoading,
   isVoiceActive,
   isVoiceSupported,
@@ -133,23 +141,46 @@ export function ConfiguratorColumn({
           className="w-full bg-[#0E0F12] border border-white/10 rounded-lg px-3.5 py-3 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/70 transition-colors resize-y leading-relaxed"
         />
 
-        {/* Quick starter stories */}
-        <div className="flex items-center flex-wrap gap-x-3 gap-y-1 text-xs text-zinc-500">
-          <span>Try sample:</span>
-          {STARTER_STORIES.map((sample) => (
-            <button
-              key={sample.label}
-              type="button"
-              onClick={() => {
-                onChangeStoryInput(sample.story);
-                onSelectSingleMode(sample.mode);
-              }}
-              className="text-zinc-400 hover:text-amber-300 underline underline-offset-4 decoration-white/15 hover:decoration-amber-400/60 transition-colors cursor-pointer"
-            >
-              {sample.label}
-            </button>
-          ))}
+        {/* Verify + Quick starter stories */}
+        <div className="flex items-center justify-between flex-wrap gap-2 pt-0.5">
+          <div className="flex items-center flex-wrap gap-x-3 gap-y-1 text-xs text-zinc-500">
+            <span>Try sample:</span>
+            {STARTER_STORIES.map((sample) => (
+              <button
+                key={sample.label}
+                type="button"
+                onClick={() => {
+                  onChangeStoryInput(sample.story);
+                  onSelectSingleMode(sample.mode);
+                }}
+                className="text-zinc-400 hover:text-amber-300 underline underline-offset-4 decoration-white/15 hover:decoration-amber-400/60 transition-colors cursor-pointer"
+              >
+                {sample.label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={onVerifyStory}
+            disabled={isVerifying || isLoading || !storyInput.trim()}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#0E0F12] border border-emerald-500/35 text-emerald-300 text-xs font-medium hover:bg-emerald-500/10 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
+          >
+            {isVerifying ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <ShieldCheck className="w-3.5 h-3.5" />
+            )}
+            {isVerifying ? 'Checking Google...' : 'Verify Facts & Date'}
+          </button>
         </div>
+
+        {quickVerification && (
+          <VerificationBanner
+            verification={quickVerification}
+            onUseCorrection={(corrected) => onChangeStoryInput(corrected)}
+          />
+        )}
       </div>
 
       {/* Duration + Audience + Line Formatting */}

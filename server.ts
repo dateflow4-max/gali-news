@@ -16,7 +16,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
-const LITE_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const LITE_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 
 function getTodayContext() {
   const now = new Date();
@@ -151,6 +151,7 @@ async function callOpenRouterFallback(params: {
   systemInstruction?: string;
   responseSchema?: Schema;
   model?: string;
+  useSearch?: boolean;
 }): Promise<{ response: GenerateContentResponse; searchUsed: boolean }> {
   const openRouterKey = process.env.OPENROUTER_API_KEY;
   if (!openRouterKey) {
@@ -179,6 +180,7 @@ async function callOpenRouterFallback(params: {
     body: JSON.stringify({
       model: chosenModel,
       messages,
+      ...(params.useSearch ? { plugins: [{ id: 'web', max_results: 6 }] } : {}),
       ...(params.responseSchema ? { response_format: { type: 'json_object' } } : {}),
     }),
   });
@@ -189,16 +191,38 @@ async function callOpenRouterFallback(params: {
   }
 
   const json = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
+    choices?: Array<{
+      message?: {
+        content?: string;
+        annotations?: Array<{
+          type?: string;
+          url_citation?: { url?: string; title?: string };
+        }>;
+      };
+    }>;
   };
-  const text = json.choices?.[0]?.message?.content || '{}';
+  const choiceMsg = json.choices?.[0]?.message;
+  const text = choiceMsg?.content || '{}';
+  const groundingChunks = (choiceMsg?.annotations || [])
+    .filter((a) => a.type === 'url_citation' && a.url_citation?.url)
+    .map((a) => ({
+      web: {
+        uri: a.url_citation?.url,
+        title: a.url_citation?.title || a.url_citation?.url,
+      },
+    }));
 
   return {
     response: {
       text,
-      candidates: [{ content: { parts: [{ text }] } }],
+      candidates: [
+        {
+          content: { parts: [{ text }] },
+          groundingMetadata: groundingChunks.length > 0 ? { groundingChunks } : undefined,
+        },
+      ],
     } as unknown as GenerateContentResponse,
-    searchUsed: false,
+    searchUsed: Boolean(params.useSearch),
   };
 }
 
@@ -358,6 +382,7 @@ async function generateWithRetry(
         contents: params.contents,
         systemInstruction: params.systemInstruction,
         responseSchema: params.responseSchema,
+        useSearch: Boolean(params.useSearch),
       });
     } catch (openRouterErr) {
       console.error('OpenRouter fallback failed:', openRouterErr);
@@ -544,10 +569,142 @@ function formatErrorMessage(err: unknown): { status: number; message: string } {
   return { status: 500, message };
 }
 
+type VerificationVerdict = 'verified' | 'mixed' | 'false-or-satire' | 'outdated' | 'unverified';
+
+interface ServerVerificationReport {
+  verdict: VerificationVerdict;
+  confidenceLabel: string;
+  publishedDate: string;
+  isRecentNews: boolean;
+  summary: string;
+  realFactsCorrection?: string;
+  checkedAt: string;
+  searchUsed: boolean;
+  sources: ExtractedSource[];
+}
+
+async function verifyStoryWithLiveSearch(
+  ai: GoogleGenAI,
+  storyText: string,
+  options?: { allowNonNews?: boolean }
+): Promise<ServerVerificationReport> {
+  const today = getTodayContext();
+  const schema: Schema = {
+    type: Type.OBJECT,
+    properties: {
+      verdict: { type: Type.STRING },
+      confidenceLabel: { type: Type.STRING },
+      publishedDate: { type: Type.STRING },
+      isRecentNews: { type: Type.BOOLEAN },
+      summary: { type: Type.STRING },
+      realFactsCorrection: { type: Type.STRING },
+    },
+    required: [
+      'verdict',
+      'confidenceLabel',
+      'publishedDate',
+      'isRecentNews',
+      'summary',
+      'realFactsCorrection',
+    ],
+  };
+
+  const { data, sources, searchUsed } = await generateGroundedJsonSingleCall<{
+    verdict: string;
+    confidenceLabel: string;
+    publishedDate: string;
+    isRecentNews: boolean;
+    summary: string;
+    realFactsCorrection?: string;
+  }>(
+    ai,
+    `${today.directive}
+
+You are a ruthless investigative fact-checker verifying a story or viral headline BEFORE a video creator films it.
+Use live Google Search right now to check authoritative news reporting (Reuters, AP, BBC, AFP, ESPN, official club/company/government statements, Snopes/AFP Fact Check, or credible local outlets).
+
+CLAIM / STORY TO VERIFY:
+${storyText}
+
+CHECKLIST:
+1. TRUTH vs FABRICATION / SATIRE:
+   - Check if this claim is confirmed by credible primary news outlets OR if it is a fabricated clickbait rumor, satire/parody account joke, AI-invented hoax, or misattributed quote (e.g. viral fake athlete contracts, fake arrests, fake quotes).
+   - If NO credible outlet reports the central claim, OR if fact-checkers/reputable outlets contradict it, classify verdict as "false-or-satire" (if clearly fabricated/satirical/debunked) or "unverified" (if zero credible corroboration exists).
+2. FRESHNESS & DATE CHECK:
+   - Find the exact real date this event/reporting occurred ("publishedDate", e.g., "December 11, 2026" or "March 2024").
+   - Set "isRecentNews": true ONLY if the main news event happened within the last 14–21 days relative to ${today.isoDate}.
+   - ${
+     options?.allowNonNews
+       ? 'Note: If this is explicitly a timeless/historical Crazy But True or Deep-Dive story (not claiming to be breaking news today) and is 100% factually true, set verdict to "verified".'
+       : 'If the story is factually real, NOT framed as history, and is older than ~30 days (e.g., 2023, 2024, 2025, or earlier in 2026), set verdict to "outdated" and state clearly when it actually happened.'
+   }
+3. REAL FACTS CORRECTION:
+   - If verdict is "false-or-satire", "mixed", or "outdated", write concrete verified reality in "realFactsCorrection" (for example, the actual contract details, actual date, or actual outcome reported by credible outlets).
+
+Allowed verdict values: "verified" | "mixed" | "false-or-satire" | "outdated" | "unverified"
+
+Return ONLY valid JSON:
+{
+  "verdict": "verified | mixed | false-or-satire | outdated | unverified",
+  "confidenceLabel": "Short 3-6 word badge like 'Verified Recent News' or 'Debunked Satire / Hoax' or 'Old News (2024)'",
+  "publishedDate": "Exact date or 'Evergreen True Story' or 'Unverified'",
+  "isRecentNews": true,
+  "summary": "1-2 clear sentences explaining what live Google Search confirmed or debunked.",
+  "realFactsCorrection": "If false, misleading, or old, state the actual verified facts here; otherwise empty string."
+}`,
+    schema,
+    `You are a skeptical newsroom fact-checker. NEVER validate an unverified viral rumor. Today is ${today.readable} (${today.isoDate}). Output JSON only.`,
+    false,
+    false,
+    undefined,
+    ThinkingLevel.MEDIUM
+  );
+
+  const normalizedVerdict: VerificationVerdict = (
+    ['verified', 'mixed', 'false-or-satire', 'outdated', 'unverified'].includes(data.verdict)
+      ? data.verdict
+      : 'unverified'
+  ) as VerificationVerdict;
+
+  return {
+    verdict: normalizedVerdict,
+    confidenceLabel: data.confidenceLabel || normalizedVerdict,
+    publishedDate: data.publishedDate || 'Unknown',
+    isRecentNews: Boolean(data.isRecentNews),
+    summary: data.summary || '',
+    realFactsCorrection: data.realFactsCorrection?.trim() || '',
+    checkedAt: today.readable,
+    searchUsed,
+    sources,
+  };
+}
+
 const app = express();
 app.use(express.json({ limit: '2mb' }));
 
-// 1. Live Web Research Briefing + 5 Tailored Creator Questions
+// 0. Live Google Search Fact-Check & Freshness Audit
+app.post('/api/verify-story', async (req: Request, res: Response) => {
+  try {
+    const { storyInput, allowNonNews } = req.body as {
+      storyInput?: string;
+      allowNonNews?: boolean;
+    };
+    if (!storyInput?.trim()) {
+      res.status(400).json({ error: 'Enter a headline, claim, or story first to verify it.' });
+      return;
+    }
+    const ai = getAiClient();
+    const verification = await verifyStoryWithLiveSearch(ai, storyInput.trim(), {
+      allowNonNews: Boolean(allowNonNews),
+    });
+    res.json(verification);
+  } catch (err) {
+    const { status, message } = formatErrorMessage(err);
+    res.status(status).json({ error: message });
+  }
+});
+
+// 1. Live Web Research Briefing + Fact-Check Gate + 5 Tailored Creator Questions
 app.post('/api/research-briefing', async (req: Request, res: Response) => {
   try {
     const { storyInput, mode, audience } = req.body as {
@@ -571,6 +728,25 @@ app.post('/api/research-briefing', async (req: Request, res: Response) => {
         keyFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
         onlineReactions: { type: Type.ARRAY, items: { type: Type.STRING } },
         suggestedAngles: { type: Type.ARRAY, items: { type: Type.STRING } },
+        verification: {
+          type: Type.OBJECT,
+          properties: {
+            verdict: { type: Type.STRING },
+            confidenceLabel: { type: Type.STRING },
+            publishedDate: { type: Type.STRING },
+            isRecentNews: { type: Type.BOOLEAN },
+            summary: { type: Type.STRING },
+            realFactsCorrection: { type: Type.STRING },
+          },
+          required: [
+            'verdict',
+            'confidenceLabel',
+            'publishedDate',
+            'isRecentNews',
+            'summary',
+            'realFactsCorrection',
+          ],
+        },
         interviewQuestions: {
           type: Type.ARRAY,
           items: {
@@ -590,6 +766,7 @@ app.post('/api/research-briefing', async (req: Request, res: Response) => {
         'keyFacts',
         'onlineReactions',
         'suggestedAngles',
+        'verification',
         'interviewQuestions',
       ],
     };
@@ -600,13 +777,28 @@ app.post('/api/research-briefing', async (req: Request, res: Response) => {
       keyFacts: string[];
       onlineReactions: string[];
       suggestedAngles: string[];
+      verification: {
+        verdict: string;
+        confidenceLabel: string;
+        publishedDate: string;
+        isRecentNews: boolean;
+        summary: string;
+        realFactsCorrection?: string;
+      };
       interviewQuestions: Array<{ id: string; question: string; placeholder: string }>;
     }>(
       ai,
       `${today.directive}
 
-Use live Google Search to research the LATEST ${today.year} reporting on this exact news topic for a short-form TikTok news creator, then return a single JSON object.
-CRITICAL: If the user's headline is happening in ${today.year} (for example November ${today.year}), search specifically for "${today.year}" news and NEVER report an old 2024 timeline instead.
+Use live Google Search to BOTH fact-check and research this topic for a short-form TikTok creator, then return a single JSON object.
+
+ANTI-FABRICATION & FRESHNESS RULE (CRITICAL):
+1. FIRST verify via live Google Search whether the central claim in Topic/Input is ACTUALLY TRUE in credible reporting (Reuters, AP, BBC, ESPN, Daily Monitor, official announcements) OR if it is a fabricated/satirical viral rumor, parody meme, clickbait hoax, or OLD/outdated story!
+2. If the headline is FALSE / SATIRICAL / FABRICATED (for example, fake sports contract terms or fake viral arrests):
+   - NEVER play along or summarize the fake claim as true!
+   - Set verification.verdict = "false-or-satire", explain clearly in verification.summary why it is false/satirical, put the ACTUAL verified truth in verification.realFactsCorrection, and make summary, keyFacts, and suggestedAngles focus on DEBUNKING the rumor and telling the real facts!
+3. If the story is real news from an OLDER date (more than ~30 days ago, e.g., 2023/2024/2025) and not breaking today:
+   - Set verification.verdict = "outdated" (unless the requested mode is Story Discovery / Crazy But True non-news deep dive), set verification.isRecentNews = false, and give the EXACT date in verification.publishedDate.
 
 Topic/Input: ${storyInput}
 Target Audience Context: ${audience || 'Global'}
@@ -614,30 +806,67 @@ Requested Mode: ${mode || 'Smart Mode'}
 
 JSON Schema to return:
 {
-  "headline": "concise working title anchored to the current event",
-  "summary": "crisp factual summary with verified ${today.year} names, dates, numbers, and full consequence chain",
-  "keyFacts": ["5 to 6 verified specific facts from the current reporting"],
-  "onlineReactions": ["4 to 5 real talking points or debates people are having online right now"],
-  "suggestedAngles": ["4 distinct angles to frame this story"],
+  "headline": "concise working title (if debunked, clearly frame as Fact-Check/Debunk or Real Story)",
+  "summary": "crisp factual summary with verified dates, names, numbers, and full consequence chain",
+  "keyFacts": ["5 to 6 verified specific facts from real reporting"],
+  "onlineReactions": ["4 to 5 real talking points or reactions people are having online"],
+  "suggestedAngles": ["4 distinct angles (include a Myth-Bust / Debunk angle if questionable)"],
+  "verification": {
+    "verdict": "verified | mixed | false-or-satire | outdated | unverified",
+    "confidenceLabel": "Short 3-6 word badge",
+    "publishedDate": "Exact date of the event/reporting",
+    "isRecentNews": true,
+    "summary": "1-2 sentences stating what credible Google Search sources confirm or debunk.",
+    "realFactsCorrection": "If false, misleading, or old, state the verified truth here; otherwise empty string."
+  },
   "interviewQuestions": [
     { "id": "q1", "question": "Specific Q1 asking their gut take on the main twist", "placeholder": "Short hint..." },
-    { "id": "q2", "question": "Specific Q2 asking which framing or villain/hero angle hits hardest", "placeholder": "Short hint..." },
-    { "id": "q3", "question": "Specific Q3 asking which concrete number or consequence to highlight", "placeholder": "Short hint..." },
-    { "id": "q4", "question": "Specific Q4 asking about local/audience relevance (Uganda vs Global)", "placeholder": "Short hint..." },
+    { "id": "q2", "question": "Specific Q2 asking which framing or angle hits hardest", "placeholder": "Short hint..." },
+    { "id": "q3", "question": "Specific Q3 asking which concrete number or fact to highlight", "placeholder": "Short hint..." },
+    { "id": "q4", "question": "Specific Q4 asking about audience relevance", "placeholder": "Short hint..." },
     { "id": "q5", "question": "Specific Q5 asking how they want the closer/punchline to land", "placeholder": "Short hint..." }
   ]
 }`,
       schema,
-      `You are a sharp newsroom producer briefing a TikTok news creator. ${today.directive} Output valid JSON only.`,
-      storyInput.trim().length > 80
+      `You are a skeptical, investigative newsroom producer & fact-checker briefing a TikTok creator. ${today.directive} NEVER validate fabricated rumors or misreport old stories as breaking today. Output valid JSON only.`,
+      false,
+      false,
+      undefined,
+      ThinkingLevel.MEDIUM
     );
 
+    const rawV = data.verification;
+    const normalizedVerdict: VerificationVerdict = (
+      rawV && ['verified', 'mixed', 'false-or-satire', 'outdated', 'unverified'].includes(rawV.verdict)
+        ? rawV.verdict
+        : searchUsed
+          ? 'unverified'
+          : 'unverified'
+    ) as VerificationVerdict;
+
+    const verificationReport: ServerVerificationReport = {
+      verdict: normalizedVerdict,
+      confidenceLabel: rawV?.confidenceLabel || normalizedVerdict,
+      publishedDate: rawV?.publishedDate || 'Unknown',
+      isRecentNews: Boolean(rawV?.isRecentNews),
+      summary: rawV?.summary || '',
+      realFactsCorrection: rawV?.realFactsCorrection?.trim() || '',
+      checkedAt: today.readable,
+      searchUsed,
+      sources,
+    };
+
     res.json({
-      ...data,
+      headline: data.headline,
+      summary: data.summary,
+      keyFacts: data.keyFacts || [],
+      onlineReactions: data.onlineReactions || [],
+      suggestedAngles: data.suggestedAngles || [],
       interviewQuestions: (data.interviewQuestions || []).slice(0, 5),
       sources,
       searchUsed,
       researchedAt: today.readable,
+      verification: verificationReport,
     });
   } catch (err) {
     const { status, message } = formatErrorMessage(err);
@@ -757,7 +986,12 @@ app.post('/api/generate-script', async (req: Request, res: Response) => {
       selectedHook?: string;
       customHook?: string;
       selectedAngle?: string;
-      briefing?: { sources?: ExtractedSource[]; searchUsed?: boolean; [key: string]: unknown } | null;
+      briefing?: {
+        sources?: ExtractedSource[];
+        searchUsed?: boolean;
+        verification?: ServerVerificationReport;
+        [key: string]: unknown;
+      } | null;
       answers?: Array<{ question: string; answer: string }>;
       brainMemories?: BrainMemoryInput[];
     };
@@ -775,6 +1009,32 @@ app.post('/api/generate-script', async (req: Request, res: Response) => {
     const modeString = Array.isArray(mode) ? mode.join(' + ') : (mode || 'Smart Mode');
     const chosenHook = customHook?.trim() || selectedHook?.trim() || '';
     const isCaptionBreaks = formatStyle !== 'paragraphs';
+    const allowNonNewsMode =
+      modeString.toLowerCase().includes('story discovery') ||
+      modeString.toLowerCase().includes('world gone wild');
+
+    let activeVerification: ServerVerificationReport | undefined = briefing?.verification;
+    let groundingSources: ExtractedSource[] = briefing?.sources ?? [];
+    let searchUsed = Boolean(briefing?.searchUsed);
+
+    if (!activeVerification) {
+      activeVerification = await verifyStoryWithLiveSearch(ai, storyInput.trim(), {
+        allowNonNews: allowNonNewsMode,
+      });
+      searchUsed = activeVerification.searchUsed || searchUsed;
+      if (activeVerification.sources.length > 0) {
+        groundingSources = activeVerification.sources;
+      }
+    }
+
+    const factCheckGuardrail =
+      activeVerification.verdict === 'false-or-satire'
+        ? `\nCRITICAL FACT-CHECK OVERRIDE (DO NOT IGNORE): Live Google Search verified that the user's input claim is FALSE / SATIRICAL / FABRICATED (${activeVerification.summary}). Real verified truth: ${activeVerification.realFactsCorrection || 'No credible evidence supports the rumor.'}. NEVER report the fabricated rumor as true! Write the script as a sharp MYTH-BUST / DEBUNK exposing why the viral claim is fake and explaining the real verified facts.\n`
+        : activeVerification.verdict === 'outdated'
+          ? `\nFRESHNESS GUARDRAIL: Live Google Search shows this story occurred on ${activeVerification.publishedDate} (NOT breaking today). State the real timeframe accurately instead of pretending it just happened today.\n`
+          : activeVerification.verdict === 'unverified' || activeVerification.verdict === 'mixed'
+            ? `\nVERIFICATION CAUTION: ${activeVerification.summary}. ${activeVerification.realFactsCorrection ? `Verified context: ${activeVerification.realFactsCorrection}` : ''} Stick strictly to verified facts and attribute claims carefully.\n`
+            : '';
 
     const schema: Schema = {
       type: Type.OBJECT,
@@ -850,7 +1110,7 @@ Build a complete TikTok News Studio production deck for this story.
 
 STORY INPUT:
 ${storyInput}
-
+${factCheckGuardrail}
 CONFIGURATION:
 - Requested Mode(s): ${modeString} (blend these modes naturally if multiple are listed)
 - Requested Vibe(s): ${Array.isArray(vibe) ? vibe.join(' + ') : (vibe || 'Investigative')}
@@ -880,7 +1140,7 @@ VOICE & PACING DISCIPLINE:
 - NEVER end with "Tell me in the comments" or "Let me know what you think below." End on a tight ironic line, a sharp unresolved question, or the real human/industry stake.
 - If the story involves real deaths, victims, or tragedies, strip ALL slang/jokes/memes immediately — keep it serious, direct, and human without melodrama.
 
-${briefing ? `VERIFIED RESEARCH BRIEFING:\n${JSON.stringify(briefing)}` : `Use live Google Search to verify all LATEST ${today.year} facts, numbers, dates, consequences, video clips, X/Instagram/TikTok accounts, and active TikTok hashtags for this story right now.`}
+${briefing ? `VERIFIED RESEARCH BRIEFING:\n${JSON.stringify(briefing)}` : `LIVE VERIFICATION SUMMARY:\n${JSON.stringify(activeVerification)}\nUse live Google Search details and verified facts above; NEVER invent facts or fake URLs.`}
 
 ${answers && answers.length > 0 ? `CREATOR'S 5 VOICE/TEXT INTERVIEW ANSWERS (treat their perspective as the backbone of the script):\n${JSON.stringify(answers)}` : ''}
 ${formatBrainPromptBlock(brainMemories)}
@@ -950,24 +1210,24 @@ Provide 7-10 rich sources (spanning Articles, YouTube videos, X posts, Instagram
       }>;
     };
 
-    let groundingSources: ExtractedSource[] = briefing?.sources ?? [];
-    let searchUsed = Boolean(briefing?.searchUsed);
-
     if (!briefing) {
       const grounded = await generateGroundedJsonSingleCall<typeof generated>(
         ai,
         scriptPrompt,
         schema,
         CREATOR_VOICE_EXAMPLES,
-        storyInput.trim().length > 80,
+        false,
         false,
         undefined,
         ThinkingLevel.MEDIUM
       );
       generated = grounded.data;
-      searchUsed = grounded.searchUsed;
+      searchUsed = searchUsed || grounded.searchUsed;
       if (grounded.sources.length > 0) {
-        groundingSources = grounded.sources;
+        const existingUrls = new Set(groundingSources.map((s) => s.url));
+        for (const s of grounded.sources) {
+          if (!existingUrls.has(s.url)) groundingSources.push(s);
+        }
       }
     } else {
       generated = await generateStructuredJson<typeof generated>(
@@ -1089,6 +1349,7 @@ Provide 7-10 rich sources (spanning Articles, YouTube videos, X posts, Instagram
       editingAssets: enrichedAssets,
       footageSearchLinks,
       searchUsed,
+      verification: activeVerification,
       createdAt: new Date().toISOString(),
     });
   } catch (err) {
@@ -1207,7 +1468,7 @@ Update what the creator asked to change (tightening timestamps smoothly) and wri
   }
 });
 
-// 5. Story Discovery Scout
+// 5. Story Discovery Scout (2-Stage Search + Live Fact-Check & Freshness Gate)
 app.post('/api/scout-stories', async (req: Request, res: Response) => {
   try {
     const { localRegion, localCount, globalCount, nicheTopic, nicheCount, selectedCategories } =
@@ -1222,10 +1483,10 @@ app.post('/api/scout-stories', async (req: Request, res: Response) => {
 
     const today = getTodayContext();
     const region = localRegion?.trim() || 'Uganda';
-    const lCount = Math.max(0, Math.min(10, Number(localCount ?? 5)));
-    const gCount = Math.max(1, Math.min(15, Number(globalCount ?? 8)));
-    const nTopic = nicheTopic?.trim() || 'Tech, Culture & Offbeat';
-    const nCount = Math.max(0, Math.min(10, Number(nicheCount ?? 5)));
+    const lCount = Math.max(0, Math.min(6, Number(localCount ?? 4)));
+    const gCount = Math.max(1, Math.min(8, Number(globalCount ?? 6)));
+    const nTopic = nicheTopic?.trim() || 'Crazy But True & Real-Story Deep Dives';
+    const nCount = Math.max(0, Math.min(6, Number(nicheCount ?? 4)));
     const activeCats =
       Array.isArray(selectedCategories) && selectedCategories.length > 0
         ? selectedCategories
@@ -1241,7 +1502,7 @@ app.post('/api/scout-stories', async (req: Request, res: Response) => {
           ];
 
     const ai = getAiClient();
-    const schema: Schema = {
+    const stage1Schema: Schema = {
       type: Type.OBJECT,
       properties: {
         stories: {
@@ -1256,6 +1517,7 @@ app.post('/api/scout-stories', async (req: Request, res: Response) => {
               strongestAngle: { type: Type.STRING },
               scrollStopperReason: { type: Type.STRING },
               verificationSource: { type: Type.STRING },
+              publishedDate: { type: Type.STRING },
               url: { type: Type.STRING },
             },
             required: [
@@ -1266,6 +1528,7 @@ app.post('/api/scout-stories', async (req: Request, res: Response) => {
               'strongestAngle',
               'scrollStopperReason',
               'verificationSource',
+              'publishedDate',
               'url',
             ],
           },
@@ -1274,54 +1537,223 @@ app.post('/api/scout-stories', async (req: Request, res: Response) => {
       required: ['stories'],
     };
 
-    const { data } = await generateGroundedJsonSingleCall<{
-      stories: Array<{
-        id: string;
-        category: string;
-        headline: string;
-        summary: string;
-        strongestAngle: string;
-        scrollStopperReason: string;
-        verificationSource: string;
-        url: string;
-      }>;
-    }>(
+    interface CandidateScoutStory {
+      id: string;
+      category: string;
+      headline: string;
+      summary: string;
+      strongestAngle: string;
+      scrollStopperReason: string;
+      verificationSource: string;
+      publishedDate: string;
+      url: string;
+    }
+
+    const stage1 = await generateGroundedJsonSingleCall<{ stories: CandidateScoutStory[] }>(
       ai,
       `${today.directive}
 ${SCOUT_METHODOLOGY_PROMPT}
 
-Use Google Search to scout genuinely scriptable stories (including BOTH current ${today.year} stories AND fascinating timeless/non-news stories for "Crazy But True" and "Real-Story Deep Dives") across these exact target allocations:
-1. ${lCount} stories local to ${region} / Africa (check local outlets like Daily Monitor, New Vision, NTV Uganda, Nile Post, News24).
-2. ${gCount} global stories spread across different countries and categories.
-3. ${nCount} stories focused on "${nTopic}" plus non-news viral/deep-dive picks.
+Use live Google Search right now to find 100% VERIFIED, REAL stories matching these targets:
+1. ${lCount} CURRENT stories (published within the last 14 days of ${today.isoDate}) local to ${region} / Africa.
+2. ${gCount} CURRENT global stories (published within the last 14 days of ${today.isoDate}) across the active news categories.
+3. ${nCount} stories focused on "${nTopic}" (for "Crazy But True" and "Real-Story Deep Dives", verified timeless/evergreen true stories are allowed, otherwise strictly last 14 days).
 
 PRIORITY CREATOR CATEGORIES TO COVER:
 ${activeCats.map((c) => `- ${c}`).join('\n')}
 
-IMPORTANT: Some stories (especially "Crazy But True" and "Real-Story Deep Dives") do NOT have to be breaking news — pick verified, mind-blowing true stories, weird loopholes, extreme human experiences, or viral creator/business/tech twists that make unforgettable short-form videos.
-Label each story's "category" cleanly using one of the priority category names above (or "${region} Local" if specifically local).
+STRICT ANTI-FAKE & RECENCY RULES:
+- NEVER include satirical memes, parody accounts, fake athlete contracts, clickbait TikTok rumors, or unverified gossip.
+- NEVER pad news categories with old 2023/2024/2025 stories! Include the REAL publishedDate for every single story.
+- Only cite real outlets/URLs found during your Google Search.
 
-Return ONLY a JSON object with this structure, ranked strongest-angle-first:
+Return ONLY a JSON object:
 {
   "stories": [
     {
       "id": "story_1",
       "category": "one of the active categories above",
-      "headline": "one-line headline",
-      "summary": "2-3 sentence summary with at least one concrete number, name, or date",
+      "headline": "factual one-line headline",
+      "summary": "2-3 sentence summary with verified numbers, names, and exact date",
       "strongestAngle": "the single strongest framing angle",
       "scrollStopperReason": "why this stops someone mid-scroll",
-      "verificationSource": "outlet or verified record name",
+      "verificationSource": "reputable outlet or verified record name",
+      "publishedDate": "e.g. Dec 11, 2026 or Evergreen (1998/documented)",
       "url": "https://..."
     }
   ]
 }`,
-      schema,
+      stage1Schema,
       `${SCOUT_METHODOLOGY_PROMPT} ${today.directive}`,
-      false
+      false,
+      false,
+      undefined,
+      ThinkingLevel.MEDIUM
     );
 
-    res.json({ stories: data.stories || [] });
+    const candidates = stage1.data.stories || [];
+    if (candidates.length === 0) {
+      res.json({
+        stories: [],
+        meta: {
+          rejectedCount: 0,
+          rejectedNotes: [],
+          verifiedAt: today.readable,
+          searchUsed: stage1.searchUsed,
+        },
+      });
+      return;
+    }
+
+    // Stage 2: Dedicated Live Google Search Fact-Check & Freshness Gate
+    const auditSchema: Schema = {
+      type: Type.OBJECT,
+      properties: {
+        audits: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              keep: { type: Type.BOOLEAN },
+              reasonIfRejected: { type: Type.STRING },
+              verifiedHeadline: { type: Type.STRING },
+              verifiedSummary: { type: Type.STRING },
+              publishedDate: { type: Type.STRING },
+              freshnessTag: { type: Type.STRING },
+              factCheckNote: { type: Type.STRING },
+              verifiedOutlet: { type: Type.STRING },
+              verifiedUrl: { type: Type.STRING },
+            },
+            required: [
+              'id',
+              'keep',
+              'reasonIfRejected',
+              'publishedDate',
+              'freshnessTag',
+              'factCheckNote',
+            ],
+          },
+        },
+      },
+      required: ['audits'],
+    };
+
+    const stage2 = await generateGroundedJsonSingleCall<{
+      audits: Array<{
+        id: string;
+        keep: boolean;
+        reasonIfRejected: string;
+        verifiedHeadline?: string;
+        verifiedSummary?: string;
+        publishedDate: string;
+        freshnessTag: string;
+        factCheckNote: string;
+        verifiedOutlet?: string;
+        verifiedUrl?: string;
+      }>;
+    }>(
+      ai,
+      `${today.directive}
+
+You are the Newsroom Fact-Check & Freshness Gate. Audit EVERY candidate story below using live Google Search BEFORE it is shown to the creator.
+
+CANDIDATE STORIES TO VERIFY:
+${JSON.stringify(
+  candidates.map((c) => ({
+    id: c.id,
+    category: c.category,
+    headline: c.headline,
+    summary: c.summary,
+    publishedDate: c.publishedDate,
+    verificationSource: c.verificationSource,
+    url: c.url,
+  }))
+)}
+
+AUDIT RULES (BE RUTHLESS):
+1. REJECT FABRICATION / SATIRE / HOAXES:
+   - Search each headline/claim on Google. If it is satirical, a parody tweet, an AI clickbait meme, or uncorroborated by reputable news outlets or documented historical records -> set "keep": false and explain why in "reasonIfRejected".
+2. REJECT OLD NEWS MASQUERADING AS CURRENT:
+   - Check the ACTUAL publication/event date.
+   - Unless category is "Crazy But True" or "Real-Story Deep Dives", if the story is OLDER than ~21 days before ${today.isoDate} (e.g., 2023, 2024, 2025, or earlier months of 2026) -> set "keep": false ("reasonIfRejected": "Outdated story from [date]").
+   - If category IS "Crazy But True" or "Real-Story Deep Dives", keep it ONLY if it is 100% true and documented, and set freshnessTag = "Evergreen (Non-News)".
+3. FIX SLIGHTLY EXAGGERATED DETAILS:
+   - If a real story has any slightly off date or number, supply "verifiedHeadline" and "verifiedSummary" with accurate facts, and set a crisp 1-sentence "factCheckNote".
+4. Set "freshnessTag" to one of: "Breaking / Recent" | "This Month" | "Evergreen (Non-News)".
+
+Return ONLY valid JSON:
+{
+  "audits": [
+    {
+      "id": "story_1",
+      "keep": true,
+      "reasonIfRejected": "",
+      "verifiedHeadline": "corrected or confirmed headline",
+      "verifiedSummary": "corrected or confirmed summary",
+      "publishedDate": "Dec 12, 2026",
+      "freshnessTag": "Breaking / Recent | This Month | Evergreen (Non-News)",
+      "factCheckNote": "Confirmed by Reuters & BBC on Dec 12, 2026",
+      "verifiedOutlet": "Reuters",
+      "verifiedUrl": "https://..."
+    }
+  ]
+}`,
+      auditSchema,
+      `You are a strict fact-checker. Drop ALL fake rumors, clickbait satire, and outdated news. Today is ${today.readable} (${today.isoDate}). Output JSON only.`,
+      false,
+      false,
+      undefined,
+      ThinkingLevel.MEDIUM
+    );
+
+    const auditMap = new Map((stage2.data.audits || []).map((a) => [a.id, a]));
+    const rejectedNotes: string[] = [];
+    const verifiedStories = candidates
+      .filter((c) => {
+        const audit = auditMap.get(c.id);
+        if (!audit) {
+          rejectedNotes.push(`Skipped unverified: ${c.headline}`);
+          return false;
+        }
+        if (!audit.keep) {
+          rejectedNotes.push(
+            `${audit.reasonIfRejected || 'Unverified/Outdated'}: ${c.headline}`
+          );
+          return false;
+        }
+        return true;
+      })
+      .map((c) => {
+        const audit = auditMap.get(c.id)!;
+        const tag =
+          audit.freshnessTag === 'Evergreen (Non-News)' ||
+          audit.freshnessTag === 'This Month' ||
+          audit.freshnessTag === 'Breaking / Recent'
+            ? audit.freshnessTag
+            : 'Breaking / Recent';
+        return {
+          ...c,
+          headline: audit.verifiedHeadline?.trim() || c.headline,
+          summary: audit.verifiedSummary?.trim() || c.summary,
+          publishedDate: audit.publishedDate || c.publishedDate,
+          freshnessTag: tag as 'Breaking / Recent' | 'This Month' | 'Evergreen (Non-News)',
+          verificationStatus: 'verified' as const,
+          factCheckNote: audit.factCheckNote || 'Verified via Google Search',
+          verificationSource: audit.verifiedOutlet?.trim() || c.verificationSource,
+          url: audit.verifiedUrl?.trim() || c.url,
+        };
+      });
+
+    res.json({
+      stories: verifiedStories,
+      meta: {
+        rejectedCount: candidates.length - verifiedStories.length,
+        rejectedNotes: rejectedNotes.slice(0, 6),
+        verifiedAt: today.readable,
+        searchUsed: stage1.searchUsed || stage2.searchUsed,
+      },
+    });
   } catch (err) {
     const { status, message } = formatErrorMessage(err);
     res.status(status).json({ error: message });

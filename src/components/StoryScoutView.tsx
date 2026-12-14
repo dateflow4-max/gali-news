@@ -1,12 +1,25 @@
 import { useState } from 'react';
-import { ArrowUpRight, Bookmark, Compass, ExternalLink, Search, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Bookmark,
+  Calendar,
+  Compass,
+  ExternalLink,
+  Loader2,
+  Search,
+  ShieldCheck,
+  Trash2,
+} from 'lucide-react';
 import { SCOUT_CATEGORY_PRESETS } from '../data/studioConfig';
-import type { SavedScoutStory, ScoutStory } from '../types/studio';
+import type { SavedScoutStory, ScoutBatchMeta, ScoutStory } from '../types/studio';
 
 interface StoryScoutViewProps {
   stories: ScoutStory[];
+  scoutMeta: ScoutBatchMeta | null;
   savedScoutStories: SavedScoutStory[];
   isLoading: boolean;
+  verifyingStoryId: string | null;
   error: string | null;
   onRunScout: (params: {
     localRegion: string;
@@ -19,17 +32,21 @@ interface StoryScoutViewProps {
   onLoadStoryIntoStudio: (story: ScoutStory) => void;
   onSaveScoutStory: (story: ScoutStory) => void;
   onDeleteSavedScoutStory: (id: string) => void;
+  onVerifyScoutStory: (story: ScoutStory) => Promise<void>;
 }
 
 export function StoryScoutView({
   stories,
+  scoutMeta,
   savedScoutStories,
   isLoading,
+  verifyingStoryId,
   error,
   onRunScout,
   onLoadStoryIntoStudio,
   onSaveScoutStory,
   onDeleteSavedScoutStory,
+  onVerifyScoutStory,
 }: StoryScoutViewProps) {
   const [localRegion, setLocalRegion] = useState('Uganda');
   const [localCount, setLocalCount] = useState(5);
@@ -281,15 +298,38 @@ export function StoryScoutView({
         )}
       </div>
 
+      {scoutTab === 'discovered' && scoutMeta && !isLoading && (
+        <div className="bg-[#16181D] border border-emerald-500/25 rounded-xl px-4 py-3 text-xs space-y-1">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
+              <ShieldCheck className="w-4 h-4 shrink-0" />
+              {scoutMeta.searchUsed
+                ? `2-Stage Google Search Fact-Check & Freshness Gate (${scoutMeta.verifiedAt})`
+                : `Fact-Check Audit (${scoutMeta.verifiedAt})`}
+            </span>
+            <span className="font-mono text-[11px] text-zinc-400">
+              {scoutMeta.rejectedCount > 0
+                ? `Blocked ${scoutMeta.rejectedCount} unverified/old candidate(s)`
+                : 'All returned stories passed verification'}
+            </span>
+          </div>
+          {scoutMeta.rejectedNotes.length > 0 && (
+            <p className="text-[11px] text-zinc-400">
+              Filtered out: {scoutMeta.rejectedNotes.join(' · ')}
+            </p>
+          )}
+        </div>
+      )}
+
       {scoutTab === 'discovered' ? (
         isLoading ? (
           <div className="bg-[#16181D] border border-white/8 rounded-xl p-12 text-center space-y-3">
             <div className="w-8 h-8 mx-auto border-2 border-amber-400/25 border-t-amber-400 rounded-full animate-spin" />
             <p className="text-sm font-display font-semibold text-zinc-100">
-              Scanning news wires, Africa beats &amp; non-news deep dives...
+              Scouting &amp; Running Live Google Search Fact-Check Gate...
             </p>
             <p className="text-xs text-zinc-400">
-              Pulling concrete numbers, scroll-stopper angles, and verification links.
+              Filtering out fake clickbait, satire rumors, and old news before showing results.
             </p>
           </div>
         ) : stories.length === 0 ? (
@@ -306,6 +346,11 @@ export function StoryScoutView({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {filteredStories.map((story) => {
               const isSaved = savedScoutStories.some((item) => item.story.id === story.id);
+              const isChecking = verifyingStoryId === story.id;
+              const isFlagged =
+                story.verificationStatus === 'false-or-satire' ||
+                story.verificationStatus === 'outdated' ||
+                story.verificationStatus === 'unverified';
               return (
                 <article
                   key={story.id}
@@ -316,6 +361,34 @@ export function StoryScoutView({
                       <span className="font-mono text-amber-400">{story.category}</span>
                       <span className="truncate">{story.verificationSource}</span>
                     </div>
+
+                    {(story.publishedDate || story.freshnessTag || story.factCheckNote) && (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono">
+                        {story.publishedDate && (
+                          <span className="inline-flex items-center gap-1 text-zinc-300">
+                            <Calendar className="w-3 h-3 text-zinc-500" />
+                            {story.publishedDate}
+                          </span>
+                        )}
+                        {story.freshnessTag && (
+                          <span className="text-amber-300/90">{story.freshnessTag}</span>
+                        )}
+                        {story.factCheckNote && (
+                          <span
+                            className={`inline-flex items-center gap-1 ${
+                              isFlagged ? 'text-red-300' : 'text-emerald-300'
+                            }`}
+                          >
+                            {isFlagged ? (
+                              <AlertTriangle className="w-3 h-3 shrink-0" />
+                            ) : (
+                              <ShieldCheck className="w-3 h-3 shrink-0" />
+                            )}
+                            <span className="line-clamp-1">{story.factCheckNote}</span>
+                          </span>
+                        )}
+                      </div>
+                    )}
 
                     <h3 className="text-base font-display font-semibold text-zinc-100 leading-snug text-balance">
                       {story.headline}
@@ -335,8 +408,8 @@ export function StoryScoutView({
                     </div>
                   </div>
 
-                  <div className="pt-3 border-t border-white/8 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3">
+                  <div className="pt-3 border-t border-white/8 flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="flex items-center flex-wrap gap-2">
                       {story.url ? (
                         <a
                           href={story.url}
@@ -350,6 +423,20 @@ export function StoryScoutView({
                       ) : (
                         <span className="text-xs text-zinc-500">{story.verificationSource}</span>
                       )}
+
+                      <button
+                        type="button"
+                        onClick={() => onVerifyScoutStory(story)}
+                        disabled={isChecking}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs bg-white/5 text-emerald-300 hover:bg-emerald-500/15 border border-emerald-500/30 disabled:opacity-50 transition-colors cursor-pointer"
+                      >
+                        {isChecking ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <ShieldCheck className="w-3 h-3" />
+                        )}
+                        {isChecking ? 'Checking...' : 'Re-Verify'}
+                      </button>
 
                       <button
                         type="button"
@@ -393,6 +480,11 @@ export function StoryScoutView({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {filteredSavedStories.map((item) => {
             const story = item.story;
+            const isChecking = verifyingStoryId === story.id;
+            const isFlagged =
+              story.verificationStatus === 'false-or-satire' ||
+              story.verificationStatus === 'outdated' ||
+              story.verificationStatus === 'unverified';
             return (
               <article
                 key={item.id}
@@ -405,6 +497,31 @@ export function StoryScoutView({
                       Saved {new Date(item.savedAt).toLocaleDateString()}
                     </span>
                   </div>
+
+                  {(story.publishedDate || story.factCheckNote) && (
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono">
+                      {story.publishedDate && (
+                        <span className="inline-flex items-center gap-1 text-zinc-300">
+                          <Calendar className="w-3 h-3 text-zinc-500" />
+                          {story.publishedDate}
+                        </span>
+                      )}
+                      {story.factCheckNote && (
+                        <span
+                          className={`inline-flex items-center gap-1 ${
+                            isFlagged ? 'text-red-300' : 'text-emerald-300'
+                          }`}
+                        >
+                          {isFlagged ? (
+                            <AlertTriangle className="w-3 h-3 shrink-0" />
+                          ) : (
+                            <ShieldCheck className="w-3 h-3 shrink-0" />
+                          )}
+                          <span>{story.factCheckNote}</span>
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                   <h3 className="text-base font-display font-semibold text-zinc-100 leading-snug text-balance">
                     {story.headline}
@@ -420,15 +537,31 @@ export function StoryScoutView({
                   </div>
                 </div>
 
-                <div className="pt-3 border-t border-white/8 flex items-center justify-between gap-3">
-                  <button
-                    type="button"
-                    onClick={() => onDeleteSavedScoutStory(item.id)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-xs hover:bg-red-500/20 transition-colors cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    Remove
-                  </button>
+                <div className="pt-3 border-t border-white/8 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onDeleteSavedScoutStory(item.id)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-300 text-xs hover:bg-red-500/20 transition-colors cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Remove
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onVerifyScoutStory(story)}
+                      disabled={isChecking}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/5 border border-emerald-500/30 text-emerald-300 text-xs hover:bg-emerald-500/15 disabled:opacity-50 transition-colors cursor-pointer"
+                    >
+                      {isChecking ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                      )}
+                      {isChecking ? 'Checking...' : 'Re-Verify'}
+                    </button>
+                  </div>
 
                   <button
                     type="button"
