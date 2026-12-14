@@ -40,6 +40,7 @@ import type {
   ScoutStory,
   ScriptModeId,
   ScriptVibeId,
+  SystemDiagnosticsReport,
   TokscriptAccountSlot,
   TokscriptInspectItem,
   TokscriptMcpTool,
@@ -248,8 +249,13 @@ export default function App() {
     hasOpenAI: false,
     hasAnthropic: false,
     hasGroq: false,
+    hasCerebras: false,
+    hasMistral: false,
+    hasSambaNova: false,
+    hasHuggingFace: false,
     tokscriptEnvSlots: 0,
     hasWebhookSecret: false,
+    keyCounts: {},
   });
 
   // TokScript MCP Pool & Engagement Inspector state
@@ -262,6 +268,14 @@ export default function App() {
   const [isInspectingTokscript, setIsInspectingTokscript] = useState(false);
   const [tokscriptError, setTokscriptError] = useState<string | null>(null);
   const tokscriptPopupRef = useRef<Window | null>(null);
+
+  // TranscriptAPI (YouTube) Browser OAuth MCP Pool state
+  const [transcriptAccounts, setTranscriptAccounts] = useState<TokscriptAccountSlot[]>([]);
+  const [transcriptTools, setTranscriptTools] = useState<TokscriptMcpTool[]>([]);
+  const [isConnectingTranscript, setIsConnectingTranscript] = useState(false);
+  const [isLoadingTranscriptTools, setIsLoadingTranscriptTools] = useState(false);
+  const [transcriptError, setTranscriptError] = useState<string | null>(null);
+  const transcriptPopupRef = useRef<Window | null>(null);
 
   // Webhooks state
   const [inboundWebhooks, setInboundWebhooks] = useState<InboundWebhookItem[]>([]);
@@ -278,6 +292,10 @@ export default function App() {
   const [supabaseError, setSupabaseError] = useState<string | null>(null);
   const supabaseHydratedRef = useRef(false);
 
+  // System Pre-Push / Deploy Diagnostics
+  const [isRunningDiagnostics, setIsRunningDiagnostics] = useState(false);
+  const [diagnosticsReport, setDiagnosticsReport] = useState<SystemDiagnosticsReport | null>(null);
+
   const refreshTokscriptAccounts = useCallback(async () => {
     try {
       const r = await fetch('/api/tokscript/accounts', { credentials: 'include' });
@@ -285,6 +303,19 @@ export default function App() {
       const data = await r.json();
       if (Array.isArray(data.accounts)) {
         setTokscriptAccounts(data.accounts as TokscriptAccountSlot[]);
+      }
+    } catch {
+      // ignore initial fetch error
+    }
+  }, []);
+
+  const refreshTranscriptAccounts = useCallback(async () => {
+    try {
+      const r = await fetch('/api/transcriptapi/accounts', { credentials: 'include' });
+      if (!r.ok) return;
+      const data = await r.json();
+      if (Array.isArray(data.accounts)) {
+        setTranscriptAccounts(data.accounts as TokscriptAccountSlot[]);
       }
     } catch {
       // ignore initial fetch error
@@ -315,10 +346,15 @@ export default function App() {
             hasOpenAI: Boolean(data.hasOpenAI),
             hasAnthropic: Boolean(data.hasAnthropic),
             hasGroq: Boolean(data.hasGroq),
+            hasCerebras: Boolean(data.hasCerebras),
+            hasMistral: Boolean(data.hasMistral),
+            hasSambaNova: Boolean(data.hasSambaNova),
+            hasHuggingFace: Boolean(data.hasHuggingFace),
             tokscriptEnvSlots: Number(data.tokscriptEnvSlots || 0),
             hasWebhookSecret: Boolean(data.hasWebhookSecret),
             hasSupabase: Boolean(data.hasSupabase),
             hasTranscriptApi: Boolean(data.hasTranscriptApi),
+            keyCounts: (data.keyCounts as Record<string, number>) || {},
           });
           if (data.hasSupabase) {
             fetch('/api/supabase/state')
@@ -361,8 +397,9 @@ export default function App() {
       })
       .catch(() => {});
     void refreshTokscriptAccounts();
+    void refreshTranscriptAccounts();
     void refreshWebhooks();
-  }, [refreshTokscriptAccounts, refreshWebhooks]);
+  }, [refreshTokscriptAccounts, refreshTranscriptAccounts, refreshWebhooks]);
 
   // Debounced cloud sync to Supabase whenever persistent workspace data changes
   useEffect(() => {
@@ -406,22 +443,32 @@ export default function App() {
   useEffect(() => {
     const handleOAuthMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
-      if (tokscriptPopupRef.current && event.source !== tokscriptPopupRef.current) return;
       const payload = event.data as { type?: string; error?: string } | null;
       if (!payload) return;
 
       if (payload.type === 'TOKSCRIPT_OAUTH_SUCCESS') {
+        if (tokscriptPopupRef.current && event.source !== tokscriptPopupRef.current) return;
         setIsConnectingTokscript(false);
         setTokscriptError(null);
         void refreshTokscriptAccounts();
       } else if (payload.type === 'TOKSCRIPT_OAUTH_ERROR') {
+        if (tokscriptPopupRef.current && event.source !== tokscriptPopupRef.current) return;
         setIsConnectingTokscript(false);
         setTokscriptError(payload.error || 'TokScript browser login did not complete.');
+      } else if (payload.type === 'TRANSCRIPTAPI_OAUTH_SUCCESS') {
+        if (transcriptPopupRef.current && event.source !== transcriptPopupRef.current) return;
+        setIsConnectingTranscript(false);
+        setTranscriptError(null);
+        void refreshTranscriptAccounts();
+      } else if (payload.type === 'TRANSCRIPTAPI_OAUTH_ERROR') {
+        if (transcriptPopupRef.current && event.source !== transcriptPopupRef.current) return;
+        setIsConnectingTranscript(false);
+        setTranscriptError(payload.error || 'YouTube TranscriptAPI browser login did not complete.');
       }
     };
     window.addEventListener('message', handleOAuthMessage);
     return () => window.removeEventListener('message', handleOAuthMessage);
-  }, [refreshTokscriptAccounts]);
+  }, [refreshTokscriptAccounts, refreshTranscriptAccounts]);
 
   useEffect(() => {
     try {
@@ -566,13 +613,14 @@ export default function App() {
   }, [learnedToneProfiles]);
 
   const getActiveBrainPayload = () => {
-    const pinned = brainMemories.filter((m) => m.pinned);
-    const others = brainMemories.filter((m) => !m.pinned);
+    const valid = brainMemories.filter((m): m is BrainMemoryNode => Boolean(m && typeof m === 'object' && m.title));
+    const pinned = valid.filter((m) => m.pinned);
+    const others = valid.filter((m) => !m.pinned);
     return [...pinned, ...others].slice(0, 10).map((m) => ({
-      category: m.category,
+      category: m.category || 'Creator Voice',
       title: m.title,
-      insight: m.insight,
-      exampleSnippet: m.exampleSnippet,
+      insight: m.insight || '',
+      exampleSnippet: m.exampleSnippet || '',
     }));
   };
 
@@ -598,8 +646,13 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          existingTitles: brainMemoriesRef.current.map((m) => m.title),
-          recentStoryTopics: savedScriptsRef.current.slice(0, 5).map((s) => s.deck.title),
+          existingTitles: (brainMemoriesRef.current || [])
+            .filter((m): m is BrainMemoryNode => Boolean(m && typeof m === 'object' && m.title))
+            .map((m) => m.title),
+          recentStoryTopics: (savedScriptsRef.current || [])
+            .filter((s) => Boolean(s && s.deck && s.deck.title))
+            .slice(0, 5)
+            .map((s) => s.deck.title),
           aiProvider: brainAiProvider,
           customModel: brainCustomModel,
         }),
@@ -607,10 +660,20 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Learning cycle failed.');
-      if (data.newMemory) {
-        setBrainMemories((prev) => [data.newMemory as BrainMemoryNode, ...prev]);
+      if (data.newMemory && typeof data.newMemory === 'object') {
+        const mem: BrainMemoryNode = {
+          id: String(data.newMemory.id || `mem_${Date.now()}`),
+          category: String(data.newMemory.category || 'Creator Voice') as BrainMemoryNode['category'],
+          title: String(data.newMemory.title || 'Creator Storytelling Instinct'),
+          insight: String(data.newMemory.insight || ''),
+          exampleSnippet: String(data.newMemory.exampleSnippet || ''),
+          sourceName: String(data.newMemory.sourceName || 'Creator Brain'),
+          pinned: Boolean(data.newMemory.pinned),
+          createdAt: String(data.newMemory.createdAt || new Date().toISOString()),
+        };
+        setBrainMemories((prev) => [mem, ...prev]);
       }
-      if (data.journalEntry) {
+      if (data.journalEntry && typeof data.journalEntry === 'object') {
         setBrainJournal((prev) => [data.journalEntry as BrainJournalEntry, ...prev].slice(0, 30));
       }
       setLastLearnedAt(new Date().toISOString());
@@ -688,21 +751,33 @@ export default function App() {
       }
     ) => {
       const idTag = jobId.slice(-8);
-      if (data.ingestedVideos?.length) {
-        const stampedVideos = data.ingestedVideos.map((v, idx) => ({
-          ...v,
-          id: `${v.id || 'vid'}_${idTag}_${idx}`,
-        }));
-        setIngestedVideos((prev) => [...stampedVideos, ...prev].slice(0, 60));
+      if (Array.isArray(data.ingestedVideos) && data.ingestedVideos.length > 0) {
+        const stampedVideos = data.ingestedVideos
+          .filter((v): v is IngestedVideoItem => Boolean(v && typeof v === 'object'))
+          .map((v, idx) => ({
+            ...v,
+            id: `${v.id || 'vid'}_${idTag}_${idx}`,
+            title: v.title || 'Creator Video',
+            creator: v.creator || 'Creator Source',
+          }));
+        if (stampedVideos.length > 0) {
+          setIngestedVideos((prev) => [...stampedVideos, ...prev].slice(0, 60));
+        }
       }
-      if (data.newMemories?.length) {
-        const stampedMemories = data.newMemories.map((m, idx) => ({
-          ...m,
-          id: `${m.id || 'mem'}_${idTag}_${idx}`,
-        }));
-        setBrainMemories((prev) => [...stampedMemories, ...prev]);
+      if (Array.isArray(data.newMemories) && data.newMemories.length > 0) {
+        const stampedMemories = data.newMemories
+          .filter((m): m is BrainMemoryNode => Boolean(m && typeof m === 'object'))
+          .map((m, idx) => ({
+            ...m,
+            id: `${m.id || 'mem'}_${idTag}_${idx}`,
+            title: m.title || 'Creator Style Pattern',
+            category: m.category || 'Creator Voice',
+          }));
+        if (stampedMemories.length > 0) {
+          setBrainMemories((prev) => [...stampedMemories, ...prev]);
+        }
       }
-      if (data.journalEntry) {
+      if (data.journalEntry && typeof data.journalEntry === 'object') {
         const stampedJournal: BrainJournalEntry = {
           ...data.journalEntry,
           id: `${data.journalEntry.id || 'journal'}_${idTag}`,
@@ -1527,6 +1602,73 @@ export default function App() {
     }
   };
 
+  const handleConnectTranscriptOAuth = async (label: string) => {
+    setTranscriptError(null);
+    setIsConnectingTranscript(true);
+    try {
+      const qs = label.trim() ? `?label=${encodeURIComponent(label.trim())}` : '';
+      const res = await fetch(`/api/transcriptapi/oauth/url${qs}`, { credentials: 'include' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not start YouTube TranscriptAPI OAuth.');
+
+      const popup = window.open(data.url, 'transcriptapi_oauth', 'width=600,height=740');
+      if (!popup) {
+        setIsConnectingTranscript(false);
+        setTranscriptError('Popup was blocked by the browser. Please allow popups and try again.');
+        return;
+      }
+      transcriptPopupRef.current = popup;
+      const timer = window.setInterval(() => {
+        if (popup.closed) {
+          window.clearInterval(timer);
+          setIsConnectingTranscript(false);
+          void refreshTranscriptAccounts();
+        }
+      }, 600);
+    } catch (err) {
+      setIsConnectingTranscript(false);
+      setTranscriptError(err instanceof Error ? err.message : 'YouTube MCP connection failed.');
+    }
+  };
+
+  const handleDisconnectTranscriptSlot = async (slotId: string) => {
+    setTranscriptError(null);
+    try {
+      const res = await fetch(`/api/transcriptapi/accounts/${encodeURIComponent(slotId)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not remove YouTube MCP slot.');
+      setTranscriptAccounts(data.accounts || []);
+    } catch (err) {
+      setTranscriptError(err instanceof Error ? err.message : 'Could not remove slot.');
+    }
+  };
+
+  const handleDiscoverTranscriptTools = async () => {
+    setTranscriptError(null);
+    setIsLoadingTranscriptTools(true);
+    try {
+      const res = await fetch('/api/transcriptapi/tools', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not fetch YouTube MCP tools.');
+      setTranscriptTools(data.tools || []);
+      if (data.accounts) setTranscriptAccounts(data.accounts);
+      setTokscriptMetaNote(
+        `Discovered ${data.tools?.length || 0} YouTube MCP tools via ${data.slotLabel}`
+      );
+    } catch (err) {
+      setTranscriptError(err instanceof Error ? err.message : 'Failed to list YouTube MCP tools.');
+    } finally {
+      setIsLoadingTranscriptTools(false);
+    }
+  };
+
   const handleInspectTokscript = async (params: {
     queryOrUrls: string;
     platformHint: 'auto' | 'tiktok' | 'instagram' | 'youtube';
@@ -1548,10 +1690,11 @@ export default function App() {
       if (!res.ok) throw new Error(data.error || 'TokScript lookup failed.');
       setTokscriptItems(data.items || []);
       if (Array.isArray(data.accounts)) setTokscriptAccounts(data.accounts);
+      void refreshTranscriptAccounts();
       setTokscriptMetaNote(
         data.viaTokscriptMcp
           ? `Fetched via ${data.slotLabel} (Pool: ${data.poolSize} slot${data.poolSize === 1 ? '' : 's'})`
-          : 'Public preview mode (connect TokScript MCP account or TOKSCRIPT_TOKENS for exact metrics & full transcripts)'
+          : 'Public preview mode (connect YouTube TranscriptAPI MCP or TokScript MCP for exact metrics & full transcripts)'
       );
     } catch (err) {
       setTokscriptError(err instanceof Error ? err.message : 'Failed to inspect video/creator.');
@@ -1728,9 +1871,7 @@ export default function App() {
     }
   };
 
-  const handleDownloadSupabaseSql = () => {
-    setSupabaseError(null);
-    const sqlContent = `-- Gali News Studio — Complete Supabase Cloud Migration SQL
+  const buildSupabaseSql = () => `-- Gali News Studio — Complete Supabase Cloud Migration SQL
 -- Includes tables, strict RLS, daily keep-alive seed, and ALL learned Brain data, videos, tones & saved scripts.
 -- Paste into Supabase Dashboard -> SQL Editor -> Run.
 
@@ -1791,6 +1932,22 @@ on conflict (id) do update set
   updated_at = now();
 `;
 
+  const handleCopySupabaseSql = async () => {
+    setSupabaseError(null);
+    const sqlContent = buildSupabaseSql();
+    try {
+      await navigator.clipboard.writeText(sqlContent);
+      setSupabaseStatusMsg(
+        `Copied complete Supabase SQL (${savedScripts.length} scripts, ${savedScoutStories.length} stories, ${brainMemories.length} Brain instincts, ${ingestedVideos.length} videos & ${learnedToneProfiles.length} tone profiles)! Open Supabase -> SQL Editor, Paste & Run.`
+      );
+    } catch {
+      setSupabaseError('Could not access clipboard directly — use "Download Seed SQL (.sql)" instead.');
+    }
+  };
+
+  const handleDownloadSupabaseSql = () => {
+    setSupabaseError(null);
+    const sqlContent = buildSupabaseSql();
     const blob = new Blob([sqlContent], { type: 'application/sql;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1801,6 +1958,46 @@ on conflict (id) do update set
     setSupabaseStatusMsg(
       `Downloaded SQL with ${savedScripts.length} scripts, ${savedScoutStories.length} stories, ${brainMemories.length} Brain instincts, ${ingestedVideos.length} videos & ${learnedToneProfiles.length} tone profiles! Paste & run it in Supabase SQL Editor.`
     );
+  };
+
+  const handleRunDiagnostics = async () => {
+    setIsRunningDiagnostics(true);
+    try {
+      const res = await fetch('/api/system/diagnostics', {
+        method: 'POST',
+        credentials: 'include',
+      });
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.checks)) {
+        setDiagnosticsReport(data as SystemDiagnosticsReport);
+      }
+      // Refresh provider availability & MCP account counts too
+      const stRes = await fetch('/api/integrations/status');
+      if (stRes.ok) {
+        const stData = await stRes.json();
+        setProviderAvailability((prev) => ({
+          ...prev,
+          hasGemini: Boolean(stData.hasGemini),
+          hasOpenRouter: Boolean(stData.hasOpenRouter),
+          hasOpenAI: Boolean(stData.hasOpenAI),
+          hasAnthropic: Boolean(stData.hasAnthropic),
+          hasGroq: Boolean(stData.hasGroq),
+          hasCerebras: Boolean(stData.hasCerebras),
+          hasMistral: Boolean(stData.hasMistral),
+          hasSambaNova: Boolean(stData.hasSambaNova),
+          hasHuggingFace: Boolean(stData.hasHuggingFace),
+          tokscriptEnvSlots: Number(stData.tokscriptEnvSlots || 0),
+          hasWebhookSecret: Boolean(stData.hasWebhookSecret),
+          hasSupabase: Boolean(stData.hasSupabase),
+          hasTranscriptApi: Boolean(stData.hasTranscriptApi),
+          keyCounts: (stData.keyCounts as Record<string, number>) || {},
+        }));
+      }
+    } catch {
+      // ignore diagnostic network failure
+    } finally {
+      setIsRunningDiagnostics(false);
+    }
   };
 
   const handleExportWorkspaceJson = () => {
@@ -1867,12 +2064,12 @@ on conflict (id) do update set
         onSelectSection={setActiveSection}
         savedCount={savedScripts.length}
         brainCount={brainMemories.length}
-        mcpCount={tokscriptAccounts.length}
+        mcpCount={tokscriptAccounts.length + transcriptAccounts.length}
         onOpenSaved={() => setIsSavedDrawerOpen(true)}
         onNewStory={handleNewStory}
       />
 
-      <main className="max-w-7xl mx-auto w-full px-4 sm:px-6 py-5 sm:py-6 flex-1 min-w-0">
+      <main className="max-w-7xl mx-auto w-full px-4 sm:px-6 pt-4 pb-24 md:py-6 flex-1 min-w-0">
         {voice.voiceError && (
           <div className="mb-4 flex items-center justify-between gap-4 bg-amber-400/10 border border-amber-400/30 rounded-lg px-4 py-2.5 text-xs text-amber-200">
             <span>{voice.voiceError}</span>
@@ -2135,6 +2332,14 @@ on conflict (id) do update set
             onConnectTokscriptOAuth={handleConnectTokscriptOAuth}
             onDisconnectTokscriptSlot={handleDisconnectTokscriptSlot}
             onDiscoverTokscriptTools={handleDiscoverTokscriptTools}
+            transcriptAccounts={transcriptAccounts}
+            transcriptTools={transcriptTools}
+            isConnectingTranscript={isConnectingTranscript}
+            isLoadingTranscriptTools={isLoadingTranscriptTools}
+            transcriptError={transcriptError}
+            onConnectTranscriptOAuth={handleConnectTranscriptOAuth}
+            onDisconnectTranscriptSlot={handleDisconnectTranscriptSlot}
+            onDiscoverTranscriptTools={handleDiscoverTranscriptTools}
             onInspectTokscript={handleInspectTokscript}
             onSendTokscriptToStudio={handleSendTokscriptToStudio}
             onSendTokscriptToBrain={handleSendTokscriptToBrain}
@@ -2159,8 +2364,12 @@ on conflict (id) do update set
             supabaseError={supabaseError}
             onSyncWorkspaceToSupabase={handleSyncWorkspaceToSupabase}
             onDownloadSupabaseSql={handleDownloadSupabaseSql}
+            onCopySupabaseSql={handleCopySupabaseSql}
             onExportWorkspaceJson={handleExportWorkspaceJson}
             onImportWorkspaceJson={handleImportWorkspaceJson}
+            onRunDiagnostics={handleRunDiagnostics}
+            isRunningDiagnostics={isRunningDiagnostics}
+            diagnosticsReport={diagnosticsReport}
             workspaceCounts={{
               scripts: savedScripts.length,
               stories: savedScoutStories.length,

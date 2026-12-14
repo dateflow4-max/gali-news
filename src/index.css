@@ -12,6 +12,13 @@
     font-family: var(--font-sans);
     background-color: #0E0F12;
     color: #F4F4F5;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button,
+  a,
+  select {
+    touch-action: manipulation;
   }
 
   h1, h2, h3, .font-display {

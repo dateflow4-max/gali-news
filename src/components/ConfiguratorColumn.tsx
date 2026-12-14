@@ -101,7 +101,7 @@ export function ConfiguratorColumn({
           <button
             type="button"
             onClick={() => onChangeWorkflowMode('guided')}
-            className={`px-3 py-2 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+            className={`px-3 py-2.5 min-h-[44px] rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
               workflowMode === 'guided'
                 ? 'bg-[#1E2128] text-zinc-100 border border-white/10'
                 : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
@@ -112,7 +112,7 @@ export function ConfiguratorColumn({
           <button
             type="button"
             onClick={() => onChangeWorkflowMode('quick')}
-            className={`px-3 py-2 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+            className={`px-3 py-2.5 min-h-[44px] rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
               workflowMode === 'quick'
                 ? 'bg-[#1E2128] text-zinc-100 border border-white/10'
                 : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
@@ -191,7 +191,7 @@ export function ConfiguratorColumn({
             type="button"
             onClick={onVerifyStory}
             disabled={isVerifying || isLoading || !storyInput.trim()}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#0E0F12] border border-emerald-500/35 text-emerald-300 text-xs font-medium hover:bg-emerald-500/10 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[42px] rounded-md bg-[#0E0F12] border border-emerald-500/35 text-emerald-300 text-xs font-medium hover:bg-emerald-500/10 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
           >
             {isVerifying ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -394,7 +394,7 @@ export function ConfiguratorColumn({
           type="button"
           onClick={onPrimaryAction}
           disabled={isLoading || !storyInput.trim()}
-          className="w-full py-3 px-4 rounded-lg bg-amber-400 text-[#0E0F12] text-sm font-semibold hover:bg-amber-300 disabled:opacity-45 disabled:cursor-not-allowed transition-colors flex items-center justify-center gap-2 cursor-pointer"
+          className="w-full py-3.5 min-h-[48px] px-4 rounded-lg bg-amber-400 text-[#0E0F12] text-sm font-semibold hover:bg-amber-300 active:bg-amber-500 disabled:opacity-45 disabled:cursor-not-allowed transition-colors flex items-center justify-center gap-2 cursor-pointer"
         >
           {workflowMode === 'guided' ? (
             <>

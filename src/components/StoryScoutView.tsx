@@ -132,7 +132,7 @@ export function StoryScoutView({
           <button
             type="submit"
             disabled={isLoading}
-            className="px-4 py-2.5 rounded-lg bg-amber-400 text-[#0E0F12] text-xs font-semibold hover:bg-amber-300 disabled:opacity-45 transition-colors inline-flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
+            className="w-full sm:w-auto justify-center px-4 py-2.5 min-h-[44px] rounded-lg bg-amber-400 text-[#0E0F12] text-xs font-semibold hover:bg-amber-300 disabled:opacity-45 transition-colors inline-flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
           >
             <Search className="w-3.5 h-3.5" />
             {isLoading ? 'Scouting Stories...' : 'Scout Stories Now'}

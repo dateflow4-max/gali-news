@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpRight,
   Brain,
   Check,
@@ -13,7 +14,9 @@ import {
   Link2,
   Loader2,
   MessageCircle,
+  Play,
   Plug,
+  Plus,
   RefreshCw,
   Search,
   Send,
@@ -23,10 +26,12 @@ import {
   Upload,
   Webhook,
   Wrench,
+  XCircle,
 } from 'lucide-react';
 import type {
   InboundWebhookItem,
   ProviderAvailability,
+  SystemDiagnosticsReport,
   TokscriptAccountSlot,
   TokscriptInspectItem,
   TokscriptMcpTool,
@@ -45,6 +50,14 @@ interface IntegrationsViewProps {
   onConnectTokscriptOAuth: (label: string) => Promise<void>;
   onDisconnectTokscriptSlot: (slotId: string) => Promise<void>;
   onDiscoverTokscriptTools: () => Promise<void>;
+  transcriptAccounts: TokscriptAccountSlot[];
+  transcriptTools: TokscriptMcpTool[];
+  isConnectingTranscript: boolean;
+  isLoadingTranscriptTools: boolean;
+  transcriptError: string | null;
+  onConnectTranscriptOAuth: (label: string) => Promise<void>;
+  onDisconnectTranscriptSlot: (slotId: string) => Promise<void>;
+  onDiscoverTranscriptTools: () => Promise<void>;
   onInspectTokscript: (params: {
     queryOrUrls: string;
     platformHint: 'auto' | 'tiktok' | 'instagram' | 'youtube';
@@ -67,8 +80,12 @@ interface IntegrationsViewProps {
   supabaseError: string | null;
   onSyncWorkspaceToSupabase: () => Promise<void>;
   onDownloadSupabaseSql: () => void;
+  onCopySupabaseSql: () => Promise<void>;
   onExportWorkspaceJson: () => void;
   onImportWorkspaceJson: (file: File) => Promise<void>;
+  onRunDiagnostics: () => Promise<void>;
+  isRunningDiagnostics: boolean;
+  diagnosticsReport: SystemDiagnosticsReport | null;
   workspaceCounts: {
     scripts: number;
     stories: number;
@@ -78,15 +95,19 @@ interface IntegrationsViewProps {
   };
 }
 
-const ENV_TEMPLATE = `# Required Core AI Engine
-GEMINI_API_KEY="your_gemini_api_key"
+const ENV_TEMPLATE = `# Required Core AI Engine (comma-separated multiple keys rotate automatically!)
+GEMINI_API_KEY="your_gemini_key_1,your_gemini_key_2"
 APP_URL="http://localhost:3000"
 
-# Multi-Provider Models (add whichever keys you want active)
+# Multi-Provider Free & Paid Models (separate multiple keys with commas to auto-rotate!)
+GROQ_API_KEY=""
+CEREBRAS_API_KEY=""
 OPENROUTER_API_KEY=""
+MISTRAL_API_KEY=""
+SAMBANOVA_API_KEY=""
+HF_TOKEN=""
 OPENAI_API_KEY=""
 ANTHROPIC_API_KEY=""
-GROQ_API_KEY=""
 
 # TokScript MCP Multi-Account Pool (optional comma-separated Bearer tokens)
 TOKSCRIPT_TOKENS=""
@@ -94,11 +115,11 @@ TOKSCRIPT_TOKENS=""
 # Incoming Webhook Secret (optional header x-webhook-secret)
 WEBHOOK_SECRET=""
 
-# Supabase Cloud DB + Daily Keep-Alive (optional — run supabase/schema.sql first)
+# Supabase Cloud DB + Daily Keep-Alive (run copied SQL in Supabase SQL Editor first)
 SUPABASE_URL=""
 SUPABASE_SERVICE_ROLE_KEY=""
 
-# YouTube TranscriptAPI (youtubetotranscript.com / transcriptapi.com)
+# YouTube TranscriptAPI REST Key (optional — or use Browser OAuth MCP button above!)
 TRANSCRIPT_API_KEY=""`;
 
 function formatCompactCount(val?: number | null): string {
@@ -131,6 +152,14 @@ export function IntegrationsView({
   onConnectTokscriptOAuth,
   onDisconnectTokscriptSlot,
   onDiscoverTokscriptTools,
+  transcriptAccounts,
+  transcriptTools,
+  isConnectingTranscript,
+  isLoadingTranscriptTools,
+  transcriptError,
+  onConnectTranscriptOAuth,
+  onDisconnectTranscriptSlot,
+  onDiscoverTranscriptTools,
   onInspectTokscript,
   onSendTokscriptToStudio,
   onSendTokscriptToBrain,
@@ -150,17 +179,23 @@ export function IntegrationsView({
   supabaseError,
   onSyncWorkspaceToSupabase,
   onDownloadSupabaseSql,
+  onCopySupabaseSql,
   onExportWorkspaceJson,
   onImportWorkspaceJson,
+  onRunDiagnostics,
+  isRunningDiagnostics,
+  diagnosticsReport,
   workspaceCounts,
 }: IntegrationsViewProps) {
   const [accountLabel, setAccountLabel] = useState('');
+  const [transcriptLabel, setTranscriptLabel] = useState('');
   const [inspectInput, setInspectInput] = useState('');
   const [platformHint, setPlatformHint] = useState<'auto' | 'tiktok' | 'instagram' | 'youtube'>(
     'auto'
   );
   const [copiedEnv, setCopiedEnv] = useState(false);
   const [copiedWebhookUrl, setCopiedWebhookUrl] = useState(false);
+  const [copiedSql, setCopiedSql] = useState(false);
 
   const inboundEndpointUrl =
     typeof window !== 'undefined'
@@ -168,11 +203,18 @@ export function IntegrationsView({
       : '/api/webhooks/inbound';
 
   const readySlotsCount = tokscriptAccounts.filter((s) => s.status === 'ready').length;
+  const readyTranscriptCount = transcriptAccounts.filter((s) => s.status === 'ready').length;
 
   const copyEnvTemplate = () => {
     navigator.clipboard.writeText(ENV_TEMPLATE).catch(() => {});
     setCopiedEnv(true);
     window.setTimeout(() => setCopiedEnv(false), 1800);
+  };
+
+  const handleCopySqlClick = async () => {
+    await onCopySupabaseSql();
+    setCopiedSql(true);
+    window.setTimeout(() => setCopiedSql(false), 2000);
   };
 
   const copyInboundUrl = () => {
@@ -190,73 +232,325 @@ export function IntegrationsView({
     });
   };
 
+  const kc = providerAvailability.keyCounts || {};
   const providerCards = [
     {
-      name: 'Google Gemini',
-      envVar: 'GEMINI_API_KEY',
+      name: 'Google Gemini (Free Tier)',
+      envVar: 'GEMINI_API_KEY (comma-separated pool)',
       active: providerAvailability.hasGemini,
+      count: kc.gemini || (providerAvailability.hasGemini ? 1 : 0),
       note: 'Gemini Primary & Flash Lite + Google Search grounding & TTS',
     },
     {
-      name: 'OpenRouter Multi-Model',
-      envVar: 'OPENROUTER_API_KEY',
+      name: 'Groq Fast Inference (Free Tier)',
+      envVar: 'GROQ_API_KEY (comma-separated pool)',
+      active: providerAvailability.hasGroq,
+      count: kc.groq || 0,
+      note: 'Ultra-fast free Llama 3.3 70B & instant fallback',
+    },
+    {
+      name: 'Cerebras Cloud (Free Tier)',
+      envVar: 'CEREBRAS_API_KEY (comma-separated pool)',
+      active: Boolean(providerAvailability.hasCerebras),
+      count: kc.cerebras || 0,
+      note: 'High-speed free Llama 3.3 70B (1M daily tokens free)',
+    },
+    {
+      name: 'OpenRouter (:free Models)',
+      envVar: 'OPENROUTER_API_KEY (comma-separated pool)',
       active: providerAvailability.hasOpenRouter,
-      note: 'DeepSeek, Llama 3.3, Perplexity Sonar, Claude & custom slugs',
+      count: kc.openrouter || 0,
+      note: 'Llama 3.3 70B (:free), DeepSeek R1 (:free) & custom slugs',
+    },
+    {
+      name: 'Mistral AI (Free Tier)',
+      envVar: 'MISTRAL_API_KEY (comma-separated pool)',
+      active: Boolean(providerAvailability.hasMistral),
+      count: kc.mistral || 0,
+      note: 'Mistral Small free tier for fast story sorting & drafts',
+    },
+    {
+      name: 'SambaNova Cloud (Free Tier)',
+      envVar: 'SAMBANOVA_API_KEY (comma-separated pool)',
+      active: Boolean(providerAvailability.hasSambaNova),
+      count: kc.sambanova || 0,
+      note: 'Fast free Meta-Llama 3.3 70B Instruct',
+    },
+    {
+      name: 'Hugging Face Router (Free)',
+      envVar: 'HF_TOKEN (comma-separated pool)',
+      active: Boolean(providerAvailability.hasHuggingFace),
+      count: kc.huggingface || 0,
+      note: 'Free Hugging Face inference router for Llama 3.3 70B',
     },
     {
       name: 'OpenAI Direct',
       envVar: 'OPENAI_API_KEY',
       active: providerAvailability.hasOpenAI,
+      count: kc.openai || 0,
       note: 'Enables GPT-4o Mini in Studio, Story Scout & Creator Brain',
     },
     {
       name: 'Anthropic Claude',
       envVar: 'ANTHROPIC_API_KEY',
       active: providerAvailability.hasAnthropic,
+      count: kc.anthropic || 0,
       note: 'Enables Claude Sonnet directly in model selectors',
     },
     {
-      name: 'Groq Fast Inference',
-      envVar: 'GROQ_API_KEY',
-      active: providerAvailability.hasGroq,
-      note: 'Enables ultra-fast Llama 3.3 70B on Groq',
+      name: 'YouTube TranscriptAPI MCP',
+      envVar: 'Browser OAuth / TRANSCRIPT_API_KEY',
+      active: Boolean(providerAvailability.hasTranscriptApi || transcriptAccounts.length > 0),
+      count: transcriptAccounts.length,
+      note: `${transcriptAccounts.length} slot(s) active — works via Browser OAuth everywhere`,
     },
     {
       name: 'TokScript MCP Pool',
       envVar: 'TOKSCRIPT_TOKENS / OAuth',
       active: tokscriptAccounts.length > 0,
+      count: tokscriptAccounts.length,
       note: `${tokscriptAccounts.length} account slot(s) configured (${readySlotsCount} ready)`,
     },
     {
       name: 'Supabase Cloud DB',
       envVar: 'SUPABASE_URL + SERVICE_ROLE_KEY',
       active: Boolean(providerAvailability.hasSupabase),
+      count: providerAvailability.hasSupabase ? 1 : 0,
       note: 'Syncs saved scripts, stories & Brain memories + daily keep-alive cron',
-    },
-    {
-      name: 'YouTube TranscriptAPI',
-      envVar: 'TRANSCRIPT_API_KEY',
-      active: Boolean(providerAvailability.hasTranscriptApi),
-      note: 'Live YouTube transcripts, channel uploads & views via youtubetotranscript.com',
     },
   ];
 
   return (
     <div className="space-y-6">
-      {/* Header Summary */}
-      <section className="bg-[#16181D] border border-white/8 rounded-xl p-5 sm:p-6 space-y-2">
-        <div className="flex items-center gap-2 text-xs font-mono text-amber-400">
-          <Plug className="w-4 h-4" />
-          <span>MCP POOL · BROWSER OAUTH · WEBHOOKS · GITHUB .ENV SETUP</span>
+      {/* Header Summary + Run Every Test Pre-Flight */}
+      <section className="bg-[#16181D] border border-white/8 rounded-xl p-5 sm:p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1.5 max-w-2xl">
+            <div className="flex items-center gap-2 text-xs font-mono text-amber-400">
+              <Plug className="w-4 h-4" />
+              <span>MCP POOL · MULTI-KEY ROTATION · PRE-PUSH TESTS · SUPABASE SQL</span>
+            </div>
+            <h1 className="text-xl font-display font-semibold text-zinc-100">
+              Connections, Free API Pools &amp; Deploy Checks
+            </h1>
+            <p className="text-sm text-zinc-400 leading-relaxed">
+              Connect multiple Browser OAuth accounts, stack comma-separated free API keys in
+              Secrets or Netlify for automatic failover, run every pre-push system test below, and
+              copy your complete Supabase SQL in one tap.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={onRunDiagnostics}
+            disabled={isRunningDiagnostics}
+            className="w-full sm:w-auto justify-center inline-flex items-center gap-2 px-4 py-2.5 min-h-[44px] rounded-lg bg-amber-400 text-[#0E0F12] text-xs font-semibold hover:bg-amber-300 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            {isRunningDiagnostics ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <Play className="w-4 h-4" />
+            )}
+            {isRunningDiagnostics ? 'Running All Tests...' : 'Run All Pre-Push & Deploy Tests'}
+          </button>
         </div>
-        <h1 className="text-xl font-display font-semibold text-zinc-100">
-          Connections, TokScript MCP &amp; Webhooks
-        </h1>
-        <p className="text-sm text-zinc-400 max-w-3xl leading-relaxed">
-          Connect multiple TokScript MCP accounts to rotate around per-account rate limits when
-          pulling transcripts, views, likes, comments, and shares, wire incoming/outgoing webhooks,
-          and manage your server-side AI provider keys safely before pushing to GitHub.
-        </p>
+
+        {diagnosticsReport && (
+          <div className="bg-[#0E0F12] border border-white/10 rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-zinc-100">
+                Pre-Push &amp; Deploy Diagnostics ({new Date(diagnosticsReport.checkedAt).toLocaleTimeString()})
+              </span>
+              <div className="flex items-center gap-2 font-mono text-[11px]">
+                <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+                  {diagnosticsReport.passedCount} PASS
+                </span>
+                {diagnosticsReport.warnCount > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/35">
+                    {diagnosticsReport.warnCount} INFO
+                  </span>
+                )}
+                {diagnosticsReport.failCount > 0 && (
+                  <span className="px-2 py-0.5 rounded bg-red-500/15 text-red-300 border border-red-500/35">
+                    {diagnosticsReport.failCount} FAIL
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {diagnosticsReport.checks.map((chk) => (
+                <div
+                  key={chk.id}
+                  className="bg-[#16181D] border border-white/8 rounded-lg p-3 flex items-start gap-2.5 text-xs"
+                >
+                  {chk.status === 'pass' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                  ) : chk.status === 'warn' ? (
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  ) : (
+                    <XCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  )}
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-semibold text-zinc-100">{chk.name}</div>
+                    <p className="text-zinc-300 leading-relaxed">{chk.summary}</p>
+                    {chk.detail && (
+                      <p className="text-[11px] text-zinc-500 break-words">{chk.detail}</p>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Section 0.5: YouTube TranscriptAPI MCP (Browser OAuth — Works Everywhere!) */}
+      <section className="bg-[#16181D] border border-emerald-500/25 rounded-xl p-5 sm:p-6 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <h2 className="text-base font-display font-semibold text-zinc-100">
+                YouTube TranscriptAPI MCP (Browser OAuth — Works on Preview &amp; Netlify!)
+              </h2>
+              <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+                {readyTranscriptCount}/{transcriptAccounts.length} Ready
+              </span>
+            </div>
+            <p className="text-xs text-zinc-400">
+              Endpoint: <span className="font-mono text-zinc-300">https://transcriptapi.com/mcp</span>{' '}
+              — Supports standard Browser OAuth right inside this web app and Netlify (plus auto-rotates
+              multiple signed-in YouTube accounts with zero API key copy-paste).
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <input
+              type="text"
+              value={transcriptLabel}
+              onChange={(e) => setTranscriptLabel(e.target.value)}
+              placeholder={`Slot label (e.g. YouTube #${transcriptAccounts.length + 1})`}
+              className="flex-1 sm:flex-initial bg-[#0E0F12] border border-white/10 rounded-lg px-3 py-2 min-h-[44px] text-sm sm:text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-emerald-400/70 sm:w-44"
+            />
+            <button
+              type="button"
+              onClick={() =>
+                onConnectTranscriptOAuth(
+                  transcriptLabel.trim() || `YouTube #${transcriptAccounts.length + 1}`
+                )
+              }
+              disabled={isConnectingTranscript}
+              className="w-full sm:w-auto justify-center inline-flex items-center gap-2 px-3.5 py-2 min-h-[44px] rounded-lg bg-emerald-400 text-[#0E0F12] text-xs font-semibold hover:bg-emerald-300 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {isConnectingTranscript ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : transcriptAccounts.length > 0 ? (
+                <Plus className="w-3.5 h-3.5" />
+              ) : (
+                <Link2 className="w-3.5 h-3.5" />
+              )}
+              {isConnectingTranscript
+                ? 'Waiting for Browser Sign-In...'
+                : transcriptAccounts.length > 0
+                  ? '+ Add Another YouTube Account'
+                  : 'Connect YouTube MCP (Browser OAuth)'}
+            </button>
+          </div>
+        </div>
+
+        {transcriptError && (
+          <div className="bg-red-500/10 border border-red-500/30 rounded-lg px-3.5 py-2.5 text-xs text-red-300 leading-relaxed">
+            {transcriptError}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+          {transcriptAccounts.length === 0 ? (
+            <div className="md:col-span-2 lg:col-span-3 bg-[#0E0F12] border border-dashed border-white/10 rounded-lg p-4 text-xs text-zinc-400 space-y-1">
+              <p className="font-medium text-zinc-200">No YouTube TranscriptAPI slots connected yet</p>
+              <p>
+                Click <span className="text-emerald-300">Connect YouTube MCP (Browser OAuth)</span>{' '}
+                above to sign in directly in your browser popup — works immediately on this preview, on
+                Netlify, and on localhost. You can add multiple accounts to rotate credits.
+              </p>
+            </div>
+          ) : (
+            transcriptAccounts.map((slot) => (
+              <div
+                key={slot.id}
+                className="bg-[#0E0F12] border border-white/8 rounded-lg p-3.5 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-zinc-100 truncate">{slot.label}</span>
+                  <span
+                    className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                      slot.status === 'ready'
+                        ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35'
+                        : slot.status === 'cooldown'
+                          ? 'bg-amber-500/15 text-amber-300 border border-amber-500/35'
+                          : 'bg-red-500/15 text-red-300 border border-red-500/35'
+                    }`}
+                  >
+                    {slot.status.toUpperCase()}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-zinc-500 font-mono">
+                  <span>{slot.source === 'oauth' ? 'Browser OAuth' : '.env Key'}</span>
+                  <span>{slot.callCount} calls</span>
+                </div>
+                {slot.lastError && (
+                  <p className="text-[11px] text-amber-300/90 line-clamp-2">{slot.lastError}</p>
+                )}
+                {slot.source === 'oauth' && (
+                  <button
+                    type="button"
+                    onClick={() => onDisconnectTranscriptSlot(slot.id)}
+                    className="inline-flex items-center gap-1 text-[11px] text-red-300 hover:text-red-200 cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    Remove Slot
+                  </button>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+
+        {transcriptAccounts.length > 0 && (
+          <div className="pt-2 border-t border-white/8 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-zinc-300">
+                Connected YouTube MCP Tools ({transcriptTools.length})
+              </span>
+              <button
+                type="button"
+                onClick={onDiscoverTranscriptTools}
+                disabled={isLoadingTranscriptTools}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0E0F12] border border-white/10 text-xs text-zinc-200 hover:border-emerald-400/50 disabled:opacity-50 cursor-pointer"
+              >
+                {isLoadingTranscriptTools ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Wrench className="w-3.5 h-3.5 text-emerald-400" />
+                )}
+                Discover Live YouTube MCP Tools
+              </button>
+            </div>
+            {transcriptTools.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-48 overflow-y-auto pr-1">
+                {transcriptTools.map((t) => (
+                  <div
+                    key={t.name}
+                    className="bg-[#0E0F12] border border-white/6 rounded-md px-2.5 py-2 text-[11px]"
+                  >
+                    <div className="font-mono text-emerald-300 truncate">{t.name}</div>
+                    <div className="text-zinc-500 line-clamp-1 mt-0.5">{t.description}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       {/* Section 1: TokScript MCP Multi-Account Pool & Engagement Search */}
@@ -278,28 +572,36 @@ export function IntegrationsView({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             <input
               type="text"
               value={accountLabel}
               onChange={(e) => setAccountLabel(e.target.value)}
-              placeholder="Slot label (e.g. Account #1)"
-              className="bg-[#0E0F12] border border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/70 w-44"
+              placeholder={`Slot label (e.g. Account #${tokscriptAccounts.length + 1})`}
+              className="flex-1 sm:flex-initial bg-[#0E0F12] border border-white/10 rounded-lg px-3 py-2 min-h-[44px] text-sm sm:text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/70 sm:w-44"
             />
             <button
               type="button"
-              onClick={() => onConnectTokscriptOAuth(accountLabel)}
+              onClick={() =>
+                onConnectTokscriptOAuth(
+                  accountLabel.trim() || `Account #${tokscriptAccounts.length + 1}`
+                )
+              }
               disabled={isConnectingTokscript}
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-amber-400 text-[#0E0F12] text-xs font-semibold hover:bg-amber-300 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+              className="w-full sm:w-auto justify-center inline-flex items-center gap-2 px-3.5 py-2 min-h-[44px] rounded-lg bg-amber-400 text-[#0E0F12] text-xs font-semibold hover:bg-amber-300 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
             >
               {isConnectingTokscript ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : tokscriptAccounts.length > 0 ? (
+                <Plus className="w-3.5 h-3.5" />
               ) : (
                 <Link2 className="w-3.5 h-3.5" />
               )}
               {isConnectingTokscript
                 ? 'Waiting for Browser Sign-In...'
-                : 'Connect TokScript Account (Browser OAuth)'}
+                : tokscriptAccounts.length > 0
+                  ? '+ Add Another TokScript Account'
+                  : 'Connect TokScript Account (Browser OAuth)'}
             </button>
           </div>
         </div>
@@ -438,9 +740,9 @@ export function IntegrationsView({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <span className="text-[11px] text-zinc-500">
               {tokscriptMetaNote ||
-                (providerAvailability.hasTranscriptApi
-                  ? 'YouTube TranscriptAPI is active for YouTube URLs, channels & keyword search (plus TokScript MCP for TikTok/IG when connected).'
-                  : 'Uses rotating TokScript MCP slots when connected, TranscriptAPI for YouTube when configured, or public preview otherwise.')}
+                (providerAvailability.hasTranscriptApi || transcriptAccounts.length > 0
+                  ? 'YouTube TranscriptAPI MCP/API is active for YouTube URLs, channels & search (plus TokScript MCP for TikTok/IG when connected).'
+                  : 'Uses rotating YouTube TranscriptAPI MCP or TokScript MCP slots when connected, or public preview otherwise.')}
             </span>
             <button
               type="submit"
@@ -713,27 +1015,30 @@ export function IntegrationsView({
           <div className="space-y-3 text-xs text-zinc-300 leading-relaxed">
             <div className="bg-[#0E0F12] border border-white/8 rounded-lg p-3.5 space-y-1.5">
               <p className="font-semibold text-zinc-100">
-                1. Browser OAuth Sign-In (No API Key Needed for Supported Apps)
+                1. Why Claude Web Connected TokScript (and How Our App Connects MCPs)
               </p>
               <p className="text-zinc-400">
-                Services that support standard OAuth 2.0 / MCP Connectors—like{' '}
-                <span className="text-amber-300">TokScript MCP</span>—let you click Sign In in a
-                browser popup and keep access tokens safely on the server without pasting secrets.
+                Claude Web uses OAuth 2.0 Connectors — it worked there because TokScript&apos;s OAuth
+                server explicitly allows <span className="font-mono text-zinc-300">claude.ai</span>,{' '}
+                <span className="font-mono text-zinc-300">chatgpt.com</span>, and{' '}
+                <span className="font-mono text-zinc-300">http://localhost:*</span>. Meanwhile,{' '}
+                <span className="text-emerald-300">YouTube TranscriptAPI MCP</span> accepts OAuth from{' '}
+                <span className="font-mono text-zinc-300">*.run.app</span> and{' '}
+                <span className="font-mono text-zinc-300">*.netlify.app</span>, so you can sign in
+                right inside this web app!
               </p>
             </div>
 
             <div className="bg-[#0E0F12] border border-white/8 rounded-lg p-3.5 space-y-1.5">
               <p className="font-semibold text-zinc-100">
-                2. Why ChatGPT Login Sessions Can&apos;t Replace API Keys
+                2. Why Raw API Keys Stay in Secrets / Netlify Env Vars
               </p>
               <p className="text-zinc-400">
-                Web browsers isolate cookies per site, so your app on Netlify or AI Studio cannot
-                read or reuse a <span className="font-mono text-zinc-300">chatgpt.com</span>{' '}
-                login session. For free/low-cost AI inside your own app without paying OpenAI, set{' '}
-                <span className="font-mono text-zinc-300">GEMINI_API_KEY</span>,{' '}
-                <span className="font-mono text-zinc-300">GROQ_API_KEY</span>, or{' '}
-                <span className="font-mono text-zinc-300">OPENROUTER_API_KEY</span> (`:free`
-                models) in Netlify Environment Variables.
+                To keep your keys safe from XSS or accidental browser leaks, this app never stores
+                raw AI provider keys in browser forms. Set free keys once in{' '}
+                <span className="text-zinc-200">Settings → Secrets</span> or{' '}
+                <span className="text-zinc-200">Netlify Environment Variables</span> and every
+                provider lights up automatically.
               </p>
             </div>
 
@@ -834,32 +1139,40 @@ export function IntegrationsView({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={onSyncWorkspaceToSupabase}
-              disabled={isPingingSupabase}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-amber-400 text-[#0E0F12] text-xs font-semibold hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
+              onClick={handleCopySqlClick}
+              className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[44px] rounded-lg bg-emerald-400 text-[#0E0F12] text-xs font-semibold hover:bg-emerald-300 cursor-pointer"
             >
-              <Database className="w-3.5 h-3.5" />
-              Push All Learned Data to Supabase
+              {copiedSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedSql ? 'Copied Full Supabase SQL!' : 'Copy Full Supabase SQL (Paste Directly)'}
             </button>
             <button
               type="button"
               onClick={onDownloadSupabaseSql}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#16181D] border border-amber-400/40 text-amber-200 text-xs font-medium hover:bg-amber-400/10 cursor-pointer"
+              className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-2 min-h-[44px] rounded-lg bg-[#16181D] border border-amber-400/40 text-amber-200 text-xs font-medium hover:bg-amber-400/10 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              Download Full Seed SQL (.sql)
+              Download Seed SQL (.sql)
+            </button>
+            <button
+              type="button"
+              onClick={onSyncWorkspaceToSupabase}
+              disabled={isPingingSupabase}
+              className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-2 min-h-[44px] rounded-lg bg-amber-400 text-[#0E0F12] text-xs font-semibold hover:bg-amber-300 disabled:opacity-50 cursor-pointer"
+            >
+              <Database className="w-3.5 h-3.5" />
+              Push Learned Data to Supabase
             </button>
             <button
               type="button"
               onClick={onExportWorkspaceJson}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#16181D] border border-white/10 text-zinc-200 text-xs hover:border-white/25 cursor-pointer"
+              className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1.5 px-3 py-2 min-h-[44px] rounded-lg bg-[#16181D] border border-white/10 text-zinc-200 text-xs hover:border-white/25 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              Export Backup (.json)
+              Export (.json)
             </button>
-            <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#16181D] border border-white/10 text-zinc-200 text-xs hover:border-white/25 cursor-pointer">
+            <label className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-1.5 px-3 py-2 min-h-[44px] rounded-lg bg-[#16181D] border border-white/10 text-zinc-200 text-xs hover:border-white/25 cursor-pointer">
               <Upload className="w-3.5 h-3.5" />
-              Import Backup (.json)
+              Import (.json)
               <input
                 type="file"
                 accept="application/json,.json"
@@ -931,10 +1244,14 @@ export function IntegrationsView({
                   }`}
                 >
                   {card.active && <CheckCircle2 className="w-3 h-3" />}
-                  {card.active ? 'ACTIVE' : 'NOT SET'}
+                  {card.active
+                    ? card.count > 1
+                      ? `${card.count} KEYS`
+                      : 'ACTIVE'
+                    : 'NOT SET'}
                 </span>
               </div>
-              <div className="font-mono text-[11px] text-amber-300/90">{card.envVar}</div>
+              <div className="font-mono text-[11px] text-amber-300/90 break-all">{card.envVar}</div>
               <p className="text-[11px] text-zinc-500 leading-relaxed">{card.note}</p>
             </div>
           ))}
@@ -943,6 +1260,87 @@ export function IntegrationsView({
         <pre className="bg-[#0E0F12] border border-white/8 rounded-lg p-3.5 text-[11px] font-mono text-zinc-300 overflow-x-auto leading-relaxed">
           {ENV_TEMPLATE}
         </pre>
+      </section>
+
+      {/* Section 4: Verified GitHub Free AI API Directories */}
+      <section className="bg-[#16181D] border border-white/8 rounded-xl p-5 sm:p-6 space-y-4">
+        <div className="space-y-1">
+          <h2 className="text-base font-display font-semibold text-zinc-100">
+            Free AI API Tiers &amp; GitHub Resource Lists
+          </h2>
+          <p className="text-xs text-zinc-400">
+            Get legitimate permanent free-tier API keys directly from these providers (add 1 key or
+            comma-separated multiple keys in Settings → Secrets or Netlify Environment Variables):
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+          {[
+            {
+              title: 'Google AI Studio (Gemini)',
+              env: 'GEMINI_API_KEY',
+              desc: 'Free Gemini Flash & Flash Lite + Search grounding.',
+              href: 'https://aistudio.google.com/apikey',
+            },
+            {
+              title: 'Groq Cloud (Free Tier)',
+              env: 'GROQ_API_KEY',
+              desc: 'Ultra-fast free Llama 3.3 70B inference.',
+              href: 'https://console.groq.com/keys',
+            },
+            {
+              title: 'Cerebras Cloud (Free Tier)',
+              env: 'CEREBRAS_API_KEY',
+              desc: '1M free daily tokens on Llama 3.3 70B.',
+              href: 'https://cloud.cerebras.ai/',
+            },
+            {
+              title: 'OpenRouter (:free Models)',
+              env: 'OPENROUTER_API_KEY',
+              desc: 'Free `:free` Llama & DeepSeek community endpoints.',
+              href: 'https://openrouter.ai/keys',
+            },
+            {
+              title: 'Mistral La Plateforme (Free)',
+              env: 'MISTRAL_API_KEY',
+              desc: 'Free Experiment tier with Mistral Small models.',
+              href: 'https://console.mistral.ai/api-keys/',
+            },
+            {
+              title: 'SambaNova Cloud (Free Tier)',
+              env: 'SAMBANOVA_API_KEY',
+              desc: 'Fast free tier on Meta Llama 3.3 70B Instruct.',
+              href: 'https://cloud.sambanova.ai/apis',
+            },
+            {
+              title: 'Hugging Face Router (Free)',
+              env: 'HF_TOKEN',
+              desc: 'Free Hugging Face serverless inference token.',
+              href: 'https://huggingface.co/settings/tokens',
+            },
+            {
+              title: 'GitHub Free LLM API Lists',
+              env: 'awesome-free-llm-apis',
+              desc: 'Curated open-source GitHub trackers of official free AI tiers.',
+              href: 'https://github.com/mnfst/awesome-free-llm-apis',
+            },
+          ].map((resItem) => (
+            <a
+              key={resItem.title}
+              href={resItem.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="bg-[#0E0F12] border border-white/8 hover:border-amber-400/45 rounded-lg p-3.5 min-h-[72px] space-y-1.5 transition-colors block"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-zinc-100">{resItem.title}</span>
+                <ExternalLink className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              </div>
+              <div className="font-mono text-[11px] text-emerald-300">{resItem.env}</div>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">{resItem.desc}</p>
+            </a>
+          ))}
+        </div>
       </section>
     </div>
   );

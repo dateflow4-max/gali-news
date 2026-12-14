@@ -197,8 +197,8 @@ export function CreatorBrainView({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
-            <label className="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-[#0E0F12] border border-white/10 text-xs text-zinc-300 cursor-pointer">
+          <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
+            <label className="inline-flex items-center gap-2 px-3 py-2 min-h-[44px] rounded-lg bg-[#0E0F12] border border-white/10 text-xs text-zinc-300 cursor-pointer">
               <input
                 type="checkbox"
                 checked={autoLearnEnabled}
@@ -212,7 +212,7 @@ export function CreatorBrainView({
               type="button"
               onClick={onRunLearnCycle}
               disabled={isLearningCycle}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-amber-400 text-[#0E0F12] text-xs font-semibold hover:bg-amber-300 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+              className="flex-1 sm:flex-initial justify-center inline-flex items-center gap-2 px-4 py-2.5 min-h-[44px] rounded-lg bg-amber-400 text-[#0E0F12] text-xs font-semibold hover:bg-amber-300 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isLearningCycle ? 'animate-spin' : ''}`} />
               {isLearningCycle ? 'Learning...' : 'Run Learning Cycle'}
@@ -696,13 +696,16 @@ export function CreatorBrainView({
             Recently Absorbed Creator Videos ({ingestedVideos.length})
           </h2>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {ingestedVideos.slice(0, 8).map((vid) => (
+            {ingestedVideos
+              .filter((vid) => Boolean(vid && typeof vid === 'object'))
+              .slice(0, 8)
+              .map((vid, idx) => (
               <div
-                key={vid.id}
+                key={vid.id || `vid_${idx}`}
                 className="p-3.5 rounded-lg bg-[#0E0F12] border border-white/8 space-y-1.5 text-xs"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-amber-400">{vid.creator}</span>
+                  <span className="font-mono text-amber-400">{vid.creator || 'Creator'}</span>
                   {vid.url && (
                     <a
                       href={vid.url}
@@ -715,7 +718,7 @@ export function CreatorBrainView({
                     </a>
                   )}
                 </div>
-                <p className="font-semibold text-zinc-100">{vid.title}</p>
+                <p className="font-semibold text-zinc-100">{vid.title || 'Creator Video'}</p>
                 <p className="text-zinc-400 line-clamp-3 leading-relaxed">{vid.extractedText}</p>
                 <p className="text-[11px] text-emerald-300/90 pt-1">
                   Takeaway: {vid.learnedTakeaway}
@@ -738,20 +741,24 @@ export function CreatorBrainView({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {filteredMemories.map((mem) => (
+          {filteredMemories
+            .filter((mem) => Boolean(mem && typeof mem === 'object'))
+            .map((mem, idx) => (
             <article
-              key={mem.id}
+              key={mem.id || `mem_${idx}`}
               className="bg-[#16181D] border border-white/8 rounded-xl p-4 sm:p-5 space-y-3 flex flex-col justify-between"
             >
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="font-mono text-amber-400">{mem.category}</span>
-                  <span className="text-zinc-500 truncate">{mem.sourceName}</span>
+                  <span className="font-mono text-amber-400">{mem.category || 'Creator Voice'}</span>
+                  <span className="text-zinc-500 truncate">{mem.sourceName || ''}</span>
                 </div>
-                <h3 className="text-sm font-display font-semibold text-zinc-100">{mem.title}</h3>
+                <h3 className="text-sm font-display font-semibold text-zinc-100">
+                  {mem.title || 'Creator Pattern'}
+                </h3>
                 <p className="text-xs text-zinc-300 leading-relaxed">{mem.insight}</p>
                 <blockquote className="text-xs text-zinc-400 italic bg-[#0E0F12] border border-white/6 rounded-lg px-3 py-2">
-                  “{mem.exampleSnippet}”
+                  “{mem.exampleSnippet || ''}”
                 </blockquote>
               </div>
 

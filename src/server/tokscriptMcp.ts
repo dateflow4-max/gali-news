@@ -117,7 +117,7 @@ export function isAllowedRequestOrigin(req: Request): boolean {
   if (!originHeader) return false;
   if (originHeader === getExpectedOrigin()) return true;
 
-  for (const envKey of ['URL', 'DEPLOY_PRIME_URL'] as const) {
+  for (const envKey of ['URL', 'DEPLOY_PRIME_URL', 'DEPLOY_URL'] as const) {
     const val = process.env[envKey];
     if (val) {
       try {
@@ -128,7 +128,25 @@ export function isAllowedRequestOrigin(req: Request): boolean {
     }
   }
 
-  if (process.env.NODE_ENV !== 'production' && originHeader === 'http://localhost:3000') {
+  try {
+    const parsedOrigin = new URL(originHeader);
+    if (parsedOrigin.protocol === 'http:' || parsedOrigin.protocol === 'https:') {
+      const rawHost =
+        (typeof req.headers['x-forwarded-host'] === 'string'
+          ? req.headers['x-forwarded-host'].split(',')[0]?.trim()
+          : undefined) || req.get('host');
+      if (rawHost && parsedOrigin.host === rawHost) {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+
+  if (
+    process.env.NODE_ENV !== 'production' &&
+    (originHeader === 'http://localhost:3000' || originHeader === 'http://127.0.0.1:3000')
+  ) {
     return true;
   }
   return false;

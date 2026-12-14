@@ -115,7 +115,11 @@ export type AiModelChoice =
   | 'openrouter-custom'
   | 'openai-gpt4o'
   | 'anthropic-claude'
-  | 'groq-llama';
+  | 'groq-llama'
+  | 'cerebras-llama'
+  | 'mistral-small'
+  | 'sambanova-llama'
+  | 'huggingface-llama';
 
 export type BrainAiProvider = AiModelChoice;
 
@@ -125,10 +129,31 @@ export interface ProviderAvailability {
   hasOpenAI: boolean;
   hasAnthropic: boolean;
   hasGroq: boolean;
+  hasCerebras?: boolean;
+  hasMistral?: boolean;
+  hasSambaNova?: boolean;
+  hasHuggingFace?: boolean;
   tokscriptEnvSlots: number;
   hasWebhookSecret: boolean;
   hasSupabase?: boolean;
   hasTranscriptApi?: boolean;
+  keyCounts?: Record<string, number>;
+}
+
+export interface SystemDiagnosticCheck {
+  id: string;
+  name: string;
+  status: 'pass' | 'warn' | 'fail';
+  summary: string;
+  detail?: string;
+}
+
+export interface SystemDiagnosticsReport {
+  checkedAt: string;
+  passedCount: number;
+  warnCount: number;
+  failCount: number;
+  checks: SystemDiagnosticCheck[];
 }
 
 export interface TokscriptAccountSlot {

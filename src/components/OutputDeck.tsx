@@ -236,11 +236,11 @@ export function OutputDeck({
             )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap w-full sm:w-auto">
             <button
               type="button"
               onClick={onOpenTeleprompter}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#0E0F12] border border-white/10 text-zinc-200 hover:border-white/25 transition-colors cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg text-xs font-medium bg-[#0E0F12] border border-white/10 text-zinc-200 hover:border-white/25 transition-colors cursor-pointer whitespace-nowrap"
             >
               <Maximize2 className="w-3.5 h-3.5" />
               Teleprompter
@@ -248,7 +248,7 @@ export function OutputDeck({
             <button
               type="button"
               onClick={onSaveDeck}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap ${
+              className={`inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap ${
                 isSaved
                   ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                   : 'bg-[#0E0F12] border-white/10 text-zinc-200 hover:border-white/25'
@@ -262,7 +262,7 @@ export function OutputDeck({
                 type="button"
                 onClick={onPushToWebhook}
                 disabled={isPushingWebhook}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#0E0F12] border border-white/10 text-zinc-200 hover:border-amber-400/50 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] rounded-lg text-xs font-medium bg-[#0E0F12] border border-white/10 text-zinc-200 hover:border-amber-400/50 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
               >
                 {isPushingWebhook ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -275,7 +275,7 @@ export function OutputDeck({
             <button
               type="button"
               onClick={copyAllEverything}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-400 text-[#0E0F12] hover:bg-amber-300 transition-colors cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg text-xs font-semibold bg-amber-400 text-[#0E0F12] hover:bg-amber-300 transition-colors cursor-pointer whitespace-nowrap"
             >
               {copiedId === 'all-bundle' ? (
                 <Check className="w-3.5 h-3.5" />
