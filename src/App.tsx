@@ -1228,17 +1228,25 @@ export default function App() {
 
   // Step 2 (Guided): Generate 5 Hooks
   const handleGenerateHooks = async () => {
-    if (!briefing) return;
     voice.stopListening();
     setStudioError(null);
     setIsLoadingHooks(true);
+    const activeBriefing = briefing || {
+      headline: (storyInput || 'Breaking Story').slice(0, 60),
+      summary: storyInput || 'User input story breakdown.',
+      keyFacts: ['Central topic under investigation.'],
+      onlineReactions: ['Active audience discussion.'],
+      suggestedAngles: ['Lead with the core development.'],
+      interviewQuestions: [],
+      sources: [],
+    };
     try {
       const res = await fetch('/api/generate-hooks', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           storyInput,
-          briefing,
+          briefing: activeBriefing,
           answers: formatInterviewAnswers(),
           audience,
           mode: getModesLabel(selectedMode),
@@ -1264,11 +1272,19 @@ export default function App() {
 
   // Step 3 (Guided): Build Final Script from chosen Hook + 5 Answers
   const handleBuildFinalScript = async () => {
-    if (!briefing) return;
     voice.stopListening();
     setStudioError(null);
     setIsLoading(true);
     setLoadingLabel('Writing script, 5 hashtags, 10 captions & video/B-roll links...');
+    const activeBriefing = briefing || {
+      headline: (storyInput || 'Breaking Story').slice(0, 60),
+      summary: storyInput || 'User input story breakdown.',
+      keyFacts: ['Central topic under investigation.'],
+      onlineReactions: ['Active audience discussion.'],
+      suggestedAngles: ['Lead with the core development.'],
+      interviewQuestions: [],
+      sources: [],
+    };
     try {
       const chosenOption = hooks.find((h) => h.id === selectedHookId);
       const res = await fetch('/api/generate-script', {
@@ -1285,7 +1301,7 @@ export default function App() {
           selectedHook: selectedHookId === 'custom' ? '' : chosenOption?.hookText || '',
           customHook: selectedHookId === 'custom' ? customHook : '',
           selectedAngle,
-          briefing,
+          briefing: activeBriefing,
           answers: formatInterviewAnswers(),
           brainMemories: getActiveBrainPayload(),
           aiProvider: studioAiProvider,
@@ -1430,12 +1446,8 @@ export default function App() {
   };
 
   const handleRunScout = async (params: {
-    localRegion: string;
-    localCount: number;
-    globalCount: number;
-    nicheTopic: string;
-    nicheCount: number;
     selectedCategories: string[];
+    categoryLimits: Record<string, number>;
   }) => {
     setScoutError(null);
     setIsScouting(true);

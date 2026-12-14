@@ -29,12 +29,8 @@ interface StoryScoutViewProps {
   verifyingStoryId: string | null;
   error: string | null;
   onRunScout: (params: {
-    localRegion: string;
-    localCount: number;
-    globalCount: number;
-    nicheTopic: string;
-    nicheCount: number;
     selectedCategories: string[];
+    categoryLimits: Record<string, number>;
   }) => Promise<void>;
   onLoadStoryIntoStudio: (story: ScoutStory) => void;
   onSaveScoutStory: (story: ScoutStory) => void;
@@ -65,11 +61,9 @@ export function StoryScoutView({
   onChangeScoutCustomModel,
   providerAvailability,
 }: StoryScoutViewProps) {
-  const [localRegion, setLocalRegion] = useState('Uganda');
-  const [localCount, setLocalCount] = useState(5);
-  const [globalCount, setGlobalCount] = useState(8);
-  const [nicheTopic, setNicheTopic] = useState('Crazy But True & Real-Story Deep Dives');
-  const [nicheCount, setNicheCount] = useState(5);
+  const [categoryLimits, setCategoryLimits] = useState<Record<string, number>>(() =>
+    SCOUT_CATEGORY_PRESETS.reduce((acc, c) => ({ ...acc, [c.id]: 3 }), {} as Record<string, number>)
+  );
   const [selectedCategories, setSelectedCategories] = useState<string[]>(() =>
     SCOUT_CATEGORY_PRESETS.map((c) => c.id)
   );
@@ -104,12 +98,8 @@ export function StoryScoutView({
     setCategoryFilter('All');
     setScoutTab('discovered');
     await onRunScout({
-      localRegion,
-      localCount,
-      globalCount,
-      nicheTopic,
-      nicheCount,
       selectedCategories,
+      categoryLimits,
     });
   };
 
@@ -152,11 +142,11 @@ export function StoryScoutView({
           />
         </div>
 
-        {/* 8 Creator Story Beats (News + Non-News Viral Stories) */}
-        <div className="pt-4 border-t border-white/8 space-y-2.5">
+        {/* 8 Creator Story Beats with Exact Story Limit Numbers */}
+        <div className="pt-4 border-t border-white/8 space-y-3">
           <div className="flex items-center justify-between gap-2 text-xs">
             <span className="font-medium text-zinc-300">
-              Story Beats to Scout ({selectedCategories.length} of {SCOUT_CATEGORY_PRESETS.length} active)
+              Story Beats &amp; Exact Limits ({selectedCategories.length} of {SCOUT_CATEGORY_PRESETS.length} active)
             </span>
             <button
               type="button"
@@ -167,91 +157,48 @@ export function StoryScoutView({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
             {SCOUT_CATEGORY_PRESETS.map((cat) => {
               const active = selectedCategories.includes(cat.id);
+              const limit = categoryLimits[cat.id] ?? 3;
               return (
-                <button
+                <div
                   key={cat.id}
-                  type="button"
-                  onClick={() => toggleCategory(cat.id)}
-                  className={`text-left px-3 py-2.5 rounded-lg border transition-colors cursor-pointer ${
+                  className={`text-left p-3 rounded-lg border transition-colors ${
                     active
                       ? 'bg-[#1E2128] border-amber-400/50 text-zinc-100'
-                      : 'bg-[#0E0F12]/70 border-white/6 text-zinc-400 hover:border-white/15'
+                      : 'bg-[#0E0F12]/70 border-white/6 text-zinc-400 opacity-60'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold truncate">{cat.label}</span>
-                    {cat.nonNewsFriendly && (
-                      <span className="text-[10px] font-mono text-amber-400/90 shrink-0">
-                        Non-News
-                      </span>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => toggleCategory(cat.id)}
+                      className="text-xs font-semibold truncate flex-1 text-left cursor-pointer hover:text-amber-300"
+                    >
+                      {cat.label} {active ? '✓' : ''}
+                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <span className="text-[10px] text-zinc-400">Limit:</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={10}
+                        value={limit}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => {
+                          const val = Math.max(1, Math.min(10, Number(e.target.value) || 1));
+                          setCategoryLimits((prev) => ({ ...prev, [cat.id]: val }));
+                        }}
+                        className="w-11 font-mono text-center bg-[#0E0F12] border border-white/10 rounded px-1 py-0.5 text-xs text-amber-300 focus:outline-none focus:border-amber-400"
+                      />
+                    </div>
                   </div>
-                  <p className="text-[11px] text-zinc-500 mt-1 line-clamp-1">{cat.examples}</p>
-                </button>
+                  <p className="text-[11px] text-zinc-500 mt-1.5 line-clamp-1">{cat.examples}</p>
+                </div>
               );
             })}
           </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-4 border-t border-white/8">
-          <label className="space-y-1">
-            <span className="block text-xs text-zinc-400">Local Beat</span>
-            <input
-              type="text"
-              value={localRegion}
-              onChange={(e) => setLocalRegion(e.target.value)}
-              className="w-full bg-[#0E0F12] border border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-amber-400/70"
-            />
-          </label>
-
-          <label className="space-y-1">
-            <span className="block text-xs text-zinc-400">Local Count</span>
-            <input
-              type="number"
-              min={0}
-              max={10}
-              value={localCount}
-              onChange={(e) => setLocalCount(Number(e.target.value))}
-              className="w-full font-mono bg-[#0E0F12] border border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-amber-400/70"
-            />
-          </label>
-
-          <label className="space-y-1">
-            <span className="block text-xs text-zinc-400">Global Count</span>
-            <input
-              type="number"
-              min={1}
-              max={15}
-              value={globalCount}
-              onChange={(e) => setGlobalCount(Number(e.target.value))}
-              className="w-full font-mono bg-[#0E0F12] border border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-amber-400/70"
-            />
-          </label>
-
-          <label className="space-y-1">
-            <span className="block text-xs text-zinc-400">Custom Focus</span>
-            <input
-              type="text"
-              value={nicheTopic}
-              onChange={(e) => setNicheTopic(e.target.value)}
-              className="w-full bg-[#0E0F12] border border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-amber-400/70"
-            />
-          </label>
-
-          <label className="space-y-1">
-            <span className="block text-xs text-zinc-400">Focus Count</span>
-            <input
-              type="number"
-              min={0}
-              max={10}
-              value={nicheCount}
-              onChange={(e) => setNicheCount(Number(e.target.value))}
-              className="w-full font-mono bg-[#0E0F12] border border-white/10 rounded-lg px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-amber-400/70"
-            />
-          </label>
         </div>
       </form>
 
